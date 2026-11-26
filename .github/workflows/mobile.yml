@@ -2,7 +2,7 @@ name: Мобильные приложения
 on:
   push:
     branches: [main]
-    paths: ['mobile/**', 'tools/package_mobile.py', 'tools/mobile_android_smoke.py', 'tools/mobile_ios_tests.*', '.github/workflows/mobile.yml']
+    paths: ['mobile/**', 'tools/package_mobile.py', 'tools/mobile_android_smoke.py', 'tools/mobile_ios_tests.*', '.github/workflows/mobile.yml', '.github/workflows/mobile-device-check.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -80,7 +80,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Launch standalone Android application
+      - name: Launch Android and verify explicit portal selection
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -138,7 +138,7 @@ jobs:
           mobile_built_app=$(find mobile/ios-build/Build/Products/Release-iphonesimulator -maxdepth 1 -name '*.app' ! -name '*-Runner.app' -print -quit)
           test "$(/usr/libexec/PlistBuddy -c 'Print:CFBundleIdentifier' "$mobile_built_app/Info.plist")" = 'ru.choppro.guard'
           ditto -c -k --sequesterRsrc --keepParent "$mobile_built_app" dist/CHOPPRO_iOS_simulator.zip
-      - name: Launch standalone iOS application
+      - name: Launch iOS and verify explicit portal selection
         run: |
           mobile_simulator=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for group in reversed(list(d["devices"].values())) for x in group if "iPhone" in x["name"]))')
           xcrun simctl boot "$mobile_simulator"

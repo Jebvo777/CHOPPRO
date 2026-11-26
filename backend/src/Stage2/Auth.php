@@ -31,14 +31,20 @@ final class Auth
     {
         $token=self::bearerToken()??($_SESSION['access_token']??'');
         if(!$token)throw new Problem(401,'AUTH_REQUIRED','Войдите в систему');
-        $row=$this->db->one("SELECT u.*,s.id session_id FROM cp_sessions s JOIN cp_users u ON u.id=s.user_id LEFT JOIN cp_tenants t ON t.id=u.tenant_id WHERE s.access_hash=? AND s.revoked_at IS NULL AND s.expires_at>UTC_TIMESTAMP() AND u.status='ACTIVE' AND u.deleted_at IS NULL AND (u.tenant_id IS NULL OR (t.status='ACTIVE' AND t.deleted_at IS NULL))",[hash('sha256',$token)]);
-        if(!$row)throw new Problem(401,'SESSION_EXPIRED','Сессия истекла или доступ отозван'); return $row;
+        $row=$this->db->one("SELECT u.*,s.id session_id,t.id active_home FROM cp_sessions s JOIN cp_users u ON u.id=s.user_id LEFT JOIN cp_tenants t ON t.id=u.tenant_id AND t.status='ACTIVE' AND t.deleted_at IS NULL WHERE s.access_hash=? AND s.revoked_at IS NULL AND s.expires_at>UTC_TIMESTAMP() AND u.status='ACTIVE' AND u.deleted_at IS NULL AND (u.role='guard' OR u.tenant_id IS NULL OR t.id IS NOT NULL)",[hash('sha256',$token)]);
+        if(!$row)throw new Problem(401,'SESSION_EXPIRED','Сессия истекла или доступ отозван');
+        if ($row['role'] === 'guard' && !$row['active_home']) {
+            $row['tenant_id'] = $row['employee_id'] = null;
+            $row['scopes'] = '[]';
+        }
+        unset($row['active_home']);
+        return $row;
     }
     public function csrf(): void
     {
         if(self::bearerToken()!==null)return;
         $path=$_GET['path']??'';
-        if(($_SERVER['HTTP_X_CHOPPRO_CLIENT']??'')==='native'&&empty($_SERVER['HTTP_COOKIE'])&&empty($_SERVER['HTTP_ORIGIN'])&&str_contains($_SERVER['CONTENT_TYPE']??'','application/json')&&in_array($path,['/v1/auth/otp/request','/v1/auth/otp/verify','/v1/auth/refresh'],true))return;
+        if(($_SERVER['HTTP_X_CHOPPRO_CLIENT']??'')==='native'&&empty($_SERVER['HTTP_COOKIE'])&&empty($_SERVER['HTTP_ORIGIN'])&&str_contains($_SERVER['CONTENT_TYPE']??'','application/json')&&in_array($path,['/v1/auth/otp/request','/v1/auth/otp/verify','/v1/auth/login','/v1/auth/mfa/verify','/v1/auth/refresh'],true))return;
         if(!hash_equals($_SESSION['csrf']??'',$_SERVER['HTTP_X_CSRF_TOKEN']??($_POST['csrf']??'')))throw new Problem(403,'CSRF','Обновите страницу и повторите действие');
     }
     public function login(array $input): array
@@ -46,7 +52,7 @@ final class Auth
         $login=trim((string)($input['login']??''));$this->limit('login:'.mb_strtolower($login),12);
         $u=$this->db->one("SELECT * FROM cp_users WHERE (email=? OR phone=?) AND status='ACTIVE' AND deleted_at IS NULL",[$login,Support::phone($login)]);
         if(!$u||!password_verify((string)($input['password']??''),$u['password_hash']??''))throw new Problem(401,'INVALID_LOGIN','Неверный логин или пароль');
-        if($u['tenant_id'] && !$this->db->one("SELECT id FROM cp_tenants WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL",[$u['tenant_id']]))throw new Problem(403,'TENANT_SUSPENDED','Доступ организации приостановлен');
+        if($u['tenant_id'] && $u['role'] !== 'guard' && !$this->db->one("SELECT id FROM cp_tenants WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL",[$u['tenant_id']]))throw new Problem(403,'TENANT_SUSPENDED','Доступ организации приостановлен');
         $access=new Access($this->db,$u);
         if($u['mfa_enabled'] || $access->allows('users.update') || $access->allows('roles.update') || in_array($u['role'],['tenant_admin','platform_admin'],true)) {
             $secret=$u['mfa_secret']?Support::decrypt($u['mfa_secret'],$this->config['key']):Totp::secret();
@@ -76,19 +82,75 @@ final class Auth
     }
     public function requestOtp(array $input): array
     {
-        $phone=Support::phone((string)($input['phone']??''));$this->limit('otp:'.$phone,5,600);
-        $u=$this->db->one("SELECT * FROM cp_users WHERE phone=? AND role='guard' AND status='ACTIVE' AND deleted_at IS NULL",[$phone]);
-        $id=Support::uuid();$code=(string)random_int(100000,999999);
-        if($u){$this->db->run('INSERT INTO cp_challenges(id,user_id,channel,code_hash,expires_at,payload) VALUES(?,?,?,?,?,?)',[$id,$u['id'],'OTP',hash_hmac('sha256',$code,$this->config['key']),gmdate('Y-m-d H:i:s',time()+300),'{}']);
-            if(!$this->config['demo']||!(int)$u['is_demo']) {
-                if(!$this->config['otp']['url'])throw new Problem(503,'OTP_PROVIDER_UNAVAILABLE','Отправка кода временно недоступна');
-                if(!str_starts_with($this->config['otp']['url'],'https://'))throw new Problem(503,'OTP_PROVIDER_UNAVAILABLE','Провайдер не настроен');
-                $ctx=stream_context_create(['http'=>['method'=>'POST','header'=>"Content-Type: application/json\r\nAuthorization: Bearer ".$this->config['otp']['token'],'content'=>Support::json(['phone'=>$phone,'code'=>$code]),'timeout'=>8]]);
-                if(@file_get_contents($this->config['otp']['url'],false,$ctx)===false)throw new Problem(503,'OTP_DELIVERY_FAILED','Не удалось отправить код');
+        $phone = Support::phone((string)($input['phone'] ?? ''));
+        if (!preg_match('/^\+[0-9]{10,15}$/D', $phone)) {
+            throw new Problem(422, 'PHONE_INVALID', 'Введите телефон с кодом страны');
+        }
+        $this->limit('otp:'.$phone, 5, 600);
+        $register = ($input['register'] ?? false) === true;
+        $name = trim((string)($input['name'] ?? ''));
+        if ($register) {
+            $this->limit('guard-registration', 10, 600);
+            if (mb_strlen($name) < 2 || mb_strlen($name) > 100) {
+                throw new Problem(422, 'NAME_INVALID', 'Укажите имя от 2 до 100 символов');
             }
         }
-        return ['challenge_id'=>$id,'expires_in'=>300]+($u&&$this->config['demo']&&(int)$u['is_demo']?['demo_code'=>$code]:[]);
+        $user = $this->db->one('SELECT id, role, status, deleted_at, is_demo FROM cp_users WHERE phone=?', [$phone]);
+        $id = Support::uuid();
+        $response = ['challenge_id' => $id, 'expires_in' => 300];
+        if (($user && ($user['role'] !== 'guard' || $user['status'] !== 'ACTIVE' || $user['deleted_at']))
+            || (!$user && !$register)) {
+            return $response;
+        }
+        $code = (string)random_int(100000,999999);
+        $isDemo = $user && $this->config['demo'] && (int)$user['is_demo'];
+        $payload = $user ? '{}' : Support::json(['phone' => $phone, 'name' => $name]);
+        $this->db->run('INSERT INTO cp_challenges(id,user_id,channel,code_hash,expires_at,payload) VALUES(?,?,?,?,?,?)', [
+            $id, $user['id'] ?? null, 'OTP', hash_hmac('sha256',$code,$this->config['key']),
+            gmdate('Y-m-d H:i:s',time()+300), $payload,
+        ]);
+        if ($isDemo) return $response + ['demo_code' => $code];
+        try {
+            $this->sendOtp($phone, $code);
+        } catch (\Throwable $error) {
+            $this->db->run('DELETE FROM cp_challenges WHERE id=?', [$id]);
+            throw $error;
+        }
+        return $response;
     }
+
+    private function sendOtp(string $phone, string $code): void
+    {
+        $provider = $this->config['otp'];
+        if (!str_starts_with($provider['url'], 'https://')) {
+            throw new Problem(503, 'OTP_PROVIDER_UNAVAILABLE', 'Сервис отправки кодов пока не подключён');
+        }
+        $context = stream_context_create(['http' => [
+            'method' => 'POST', 'timeout' => 8, 'follow_location' => 0,
+            'header' => "Content-Type: application/json\r\nAuthorization: Bearer ".$provider['token'],
+            'content' => Support::json(['phone' => $phone, 'code' => $code]),
+        ]]);
+        if (@file_get_contents($provider['url'], false, $context) === false
+            || !preg_match('~^HTTP/\S+ 2[0-9]{2}\b~', $http_response_header[0] ?? '')) {
+            throw new Problem(503, 'OTP_DELIVERY_FAILED', 'Не удалось отправить код. Повторите позже.');
+        }
+    }
+
+    private function registerGuard(array $challenge): array
+    {
+        $profile = Support::decode($challenge['payload']);
+        if (empty($profile['phone']) || empty($profile['name'])) {
+            throw new Problem(401, 'CHALLENGE_EXPIRED', 'Запросите новый код');
+        }
+        // A second verified challenge for this phone can complete concurrently.
+        $this->db->run("INSERT INTO cp_users (id, name, phone, role, scopes, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'guard', '[]', 'ACTIVE', UTC_TIMESTAMP(), UTC_TIMESTAMP())
+            ON DUPLICATE KEY UPDATE id=cp_users.id", [Support::uuid(), $profile['name'], $profile['phone']]);
+        $user = $this->db->one("SELECT * FROM cp_users WHERE phone=? AND role='guard' AND status='ACTIVE' AND deleted_at IS NULL FOR UPDATE", [$profile['phone']]);
+        if (!$user) throw new Problem(409, 'ACCOUNT_UNAVAILABLE', 'Этот номер уже привязан к другой учётной записи');
+        return $user;
+    }
+
     public function verifyOtp(array $input): array
     {
         return $this->db->transaction(function()use($input){
@@ -96,7 +158,7 @@ final class Auth
             if(!$c||(int)$c['attempts']>=5)throw new Problem(401,'CHALLENGE_EXPIRED','Код недоступен');
             $this->db->run('UPDATE cp_challenges SET attempts=attempts+1 WHERE id=?',[$c['id']]);
             if(!hash_equals($c['code_hash'],hash_hmac('sha256',(string)($input['code']??''),$this->config['key'])))return ['_error'=>new Problem(401,'INVALID_OTP','Неверный код')];
-            $u=$this->db->one("SELECT * FROM cp_users WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL",[$c['user_id']]);if(!$u)throw new Problem(401,'INVALID_LOGIN','Доступ отозван');
+            $u=$c['user_id'] ? $this->db->one("SELECT * FROM cp_users WHERE id=? AND role='guard' AND status='ACTIVE' AND deleted_at IS NULL",[$c['user_id']]) : $this->registerGuard($c);if(!$u)throw new Problem(401,'INVALID_LOGIN','Доступ отозван');
             $this->db->run('UPDATE cp_challenges SET used_at=UTC_TIMESTAMP() WHERE id=?',[$c['id']]);return $this->issue($u);
         });
     }

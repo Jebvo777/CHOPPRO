@@ -1,43 +1,104 @@
-import pathlib,re,subprocess,time,xml.etree.ElementTree as ET
+"""Exercise portal selection in a freshly installed Android test application."""
 
-output=pathlib.Path('dist');output.mkdir(exist_ok=True)
-def adb(*args):
- return subprocess.check_output(['adb',*args],timeout=35).decode(errors='replace')
-def nodes():
- adb('shell','uiautomator','dump','/sdcard/choppro-ui.xml')
- return list(ET.fromstring(adb('exec-out','cat','/sdcard/choppro-ui.xml')).iter('node'))
-def wait(text=None,resource=None,timeout=90):
- deadline=time.monotonic()+timeout
- while time.monotonic()<deadline:
-  try:
-   current=nodes()
-   for node in current:
-    if (text is None or node.get('text','').casefold()==text.casefold() or node.get('content-desc','').casefold()==text.casefold()) and (resource is None or node.get('resource-id','').endswith(resource)):return node
-  except (subprocess.SubprocessError,ET.ParseError):pass
-  time.sleep(1)
- raise RuntimeError('Экран или элемент не появился: '+str(text or resource))
-def tap(text=None,resource=None):
- node=wait(text,resource);bounds=[int(v) for v in re.findall(r'\d+',node.get('bounds',''))]
- if len(bounds)!=4:raise RuntimeError('Элемент не имеет координат: '+str(text or resource))
- adb('shell','input','tap',str((bounds[0]+bounds[2])//2),str((bounds[1]+bounds[3])//2))
-def screenshot(name):
- (output/name).write_bytes(subprocess.check_output(['adb','exec-out','screencap','-p'],timeout=35))
-try:
- wait('Вход сотрудника');address=wait(resource='server-url').get('text','');assert 'https://system404-extra.ru/choppro/' in address,'Адрес портала заполнен'
- screenshot('CHOPPRO_Android_login.png');tap('Демонстрационный сотрудник');tap(resource='login-submit');wait('Подставить код')
- tap(resource='otp');adb('shell','input','text','000000');adb('shell','input','keyevent','4');tap(resource='login-submit');wait('Неверный код')
- tap('Подставить код');tap(resource='login-submit');wait('Ваш рабочий день',timeout=150);wait('На связи');screenshot('CHOPPRO_Android_home.png')
- tap('Смены');wait('Ваши смены');screenshot('CHOPPRO_Android_shifts.png')
- tap('Обходы');wait('Обходы объектов');screenshot('CHOPPRO_Android_patrols.png')
- tap('Журнал');wait('Журнал отправки');screenshot('CHOPPRO_Android_journal.png')
- tap('Профиль');wait('Ваш профиль');screenshot('CHOPPRO_Android_profile.png')
- adb('shell','am','force-stop','ru.choppro.guard');adb('shell','am','start','-W','-n','ru.choppro.guard/.MainActivity');wait('Ваш рабочий день',timeout=150);wait('На связи');screenshot('CHOPPRO_Android_reopened.png')
- tap('Профиль');tap('Выйти');tap('Продолжить');wait('Вход сотрудника');screenshot('CHOPPRO_Android_screen.png')
- print('PASS standalone APK: prefilled live portal, invalid OTP rejection, successful native login, shifts, patrols, journal, profile, encrypted storage and session across restart, logout')
-except Exception:
- screenshot('CHOPPRO_Android_failure.png')
- try:
-  visible=[n.get('text') or n.get('content-desc') for n in nodes() if n.get('text') or n.get('content-desc')]
-  print('Состояние экрана:',re.sub(r'\b\d{6,}\b','[скрыто]',str(visible)))
- except Exception:pass
- raise
+from pathlib import Path
+import re
+import subprocess
+import time
+from xml.etree import ElementTree
+
+
+OUTPUT = Path("dist")
+PACKAGE = "ru.choppro.guard"
+LOOPBACK_PORTAL = "https://127.0.0.1:9/"
+OUTPUT.mkdir(exist_ok=True)
+
+
+def adb(*arguments):
+    return subprocess.check_output(["adb", *arguments], timeout=40).decode(errors="replace")
+
+
+def ui_nodes():
+    adb("shell", "uiautomator", "dump", "/sdcard/choppro-ui.xml")
+    return ElementTree.fromstring(adb("exec-out", "cat", "/sdcard/choppro-ui.xml")).iter("node")
+
+
+def wait(*, text=None, resource=None, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            for node in ui_nodes():
+                if text and text not in (node.get("text", ""), node.get("content-desc", "")):
+                    continue
+                if resource and node.get("resource-id", "").split("/")[-1] != resource:
+                    continue
+                return node
+        except (ElementTree.ParseError, subprocess.SubprocessError):
+            pass
+        time.sleep(1)
+    raise RuntimeError(f"Элемент не появился: {text or resource}")
+
+
+def tap(resource):
+    node = wait(resource=resource)
+    bounds = [int(number) for number in re.findall(r"\d+", node.get("bounds", ""))]
+    if len(bounds) != 4:
+        raise RuntimeError("Нет координат у элемента " + resource)
+    left, top, right, bottom = bounds
+    adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+
+
+def enter_address(value, previous=""):
+    tap("server-url")
+    if previous:
+        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+        adb("shell", "input", "keyevent", *(["KEYCODE_DEL"] * len(previous)))
+    adb("shell", "input", "text", value)
+    keyboard = adb("shell", "dumpsys", "input_method")
+    if "mInputShown=true" in keyboard or "mIsInputViewShown=true" in keyboard:
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    tap("portal-confirm")
+
+
+def screenshot(filename):
+    data = subprocess.check_output(["adb", "exec-out", "screencap", "-p"], timeout=30)
+    (OUTPUT / filename).write_bytes(data)
+
+
+def check_login():
+    wait(text="Вход сотрудника")
+    portal = wait(resource="current-portal")
+    assert LOOPBACK_PORTAL in (portal.get("text", "") + portal.get("content-desc", ""))
+    wait(resource="phone")
+    assert wait(resource="login-submit").get("enabled") == "false"
+
+
+def main():
+    wait(text="Подключить портал")
+    address = wait(resource="server-url")
+    value = address.get("text", "")
+    hint = address.get("hint", "")
+    assert value in ("", hint, "https://"), "Адрес предзаполнен"
+    assert wait(resource="portal-confirm").get("enabled") == "false"
+    screenshot("CHOPPRO_Android_portal.png")
+
+    insecure = "http://127.0.0.1:9/"
+    enter_address(insecure)
+    wait(text="Укажите адрес с HTTPS")
+    enter_address(LOOPBACK_PORTAL, previous=insecure)
+    check_login()
+    screenshot("CHOPPRO_Android_login.png")
+
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
+    check_login()
+    tap("change-portal")
+    wait(text="Подключить портал")
+    print("PASS Android: выбор HTTPS-портала, локальная проверка адреса, экран входа и восстановление выбора")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        screenshot("CHOPPRO_Android_failure.png")
+        raise

@@ -1,9 +1,8 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
-import Constants from 'expo-constants';
 import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
-import { Api, normalizeEndpoint } from './core/api';
+import { Api, browserEndpoint, normalizeEndpoint, sessionForEndpoint } from './core/api';
 import { EventQueue } from './core/queue';
 import type { EventType, KeyValue, QueuedEvent, Row, Session, Snapshot } from './core/types';
 import { openStorage, secret } from './platform/storage';
@@ -11,7 +10,7 @@ import { appendFile, removeFile, downloadFile } from './platform/files';
 interface State {
   ready: boolean; endpoint: string; api: Api | null; snapshot: Snapshot | null; events: QueuedEvent[];
   online: boolean; syncing: boolean; message: string; device: string;
-  configure(value: string): Promise<Api>; login(session: Session): Promise<void>; logout(): Promise<void>;
+  configure(value: string): Promise<void>; changePortal(): Promise<void>; login(session: Session, client: Api): Promise<void>; logout(): Promise<void>;
   refresh(): Promise<void>; sync(): Promise<void>; retry(id: string): Promise<void>;
   enqueue(type: EventType,payload: Row): Promise<string>;
   incident(payload:Row,files:Row[]):Promise<string>;
@@ -20,15 +19,23 @@ interface State {
   openFile(file:Row):Promise<void>;
 }
 const Context = createContext<State | null>(null);
-const defaultPortal = Platform.OS === 'web' ? '' : String(Constants.expoConfig?.extra?.apiUrl ?? '').trim();
+const selectedPortalKey = 'portal.selected.v1';
 export function useApp(): State { const value = useContext(Context); if (!value) throw new Error('Приложение не готово'); return value; }
 export function Provider({children}: {children: React.ReactNode}) {
-  const [ready,setReady] = useState(false), [endpoint,setEndpoint] = useState(defaultPortal), [api,setApi] = useState<Api | null>(null), [snapshot,setSnapshot] = useState<Snapshot | null>(null), [events,setEvents] = useState<QueuedEvent[]>([]), [online,setOnline] = useState(true), [syncing,setSyncing] = useState(false), [message,setMessage] = useState(''), [device,setDevice] = useState('');
+  const [ready,setReady] = useState(false), [endpoint,setEndpoint] = useState(''), [api,setApi] = useState<Api | null>(null), [snapshot,setSnapshot] = useState<Snapshot | null>(null), [events,setEvents] = useState<QueuedEvent[]>([]), [online,setOnline] = useState(true), [syncing,setSyncing] = useState(false), [message,setMessage] = useState(''), [device,setDevice] = useState('');
   const current = useRef<Api | null>(null), storage = useRef<KeyValue | null>(null), queue = useRef<EventQueue | null>(null), flight = useRef<Promise<void> | null>(null), syncAgain = useRef(false), onlineRef = useRef(true);
   async function connect(session: Session,a: Api) {
-    await a.use(session); const owner = a.endpoint + '|' + session.user.id;
-    const ownerStore = await openStorage(owner); storage.current = ownerStore;
+    if (a !== current.current) throw new Error('Выбран другой портал. Войдите заново.');
+    await a.use(session);
+    if (a !== current.current) return;
+    if (session.user.role !== 'guard') {
+      queue.current=null; storage.current=null; setSnapshot(null); setEvents([]);
+      setMessage(''); setSyncing(false); setReady(true); return;
+    }
+    const owner = a.endpoint + '|' + session.user.id;
+    const ownerStore = await openStorage(owner); if (current.current !== a) return; storage.current = ownerStore;
     const cached = await ownerStore.get('snapshot');
+    if (current.current !== a) return;
     setSnapshot(cached ? JSON.parse(cached) as Snapshot : null);
     const ownerQueue = new EventQueue(ownerStore, async event => {
       if (current.current !== a || !a.session) throw new Error('Войдите в тот же аккаунт для отправки событий');
@@ -36,13 +43,13 @@ export function Provider({children}: {children: React.ReactNode}) {
         const raw=event.payload.file.fileKey?await ownerStore.get(event.payload.file.fileKey):null;
         const file=raw?JSON.parse(raw) as Row:event.payload.file;
         if(!file.bytes)throw Object.assign(new Error('Вложение не найдено на устройстве'),{status:422});
-        const form = new FormData(); form.append('event_key',event.id); form.append('incident_event_key',event.payload.incident_event_key);
+        const form = new FormData(); if (event.tenant_id) form.append('tenant_id', event.tenant_id); form.append('event_key',event.id); form.append('incident_event_key',event.payload.incident_event_key);
         const cleanup = await appendFile(form,file);
         try { const result = await a.request('/v1/mobile/upload','POST',form); await removeFile(file.uri ?? '');if(event.payload.file.fileKey)await ownerStore.remove(event.payload.file.fileKey);return result; }
         finally { if (typeof cleanup === 'function') await cleanup(); }
       }
       const payload = { ...event.payload }; delete payload.depends_on;
-      return a.request('/v1/mobile/events','POST',{id:event.id,type:event.type,client_time:event.client_time,device_id:event.device_id,payload});
+      return a.request('/v1/mobile/events','POST',{id:event.id,type:event.type,client_time:event.client_time,device_id:event.device_id,tenant_id:event.tenant_id,payload});
     },() => {if(queue.current===ownerQueue)setEvents(ownerQueue.list());});
     queue.current=ownerQueue;await ownerQueue.load(); setEvents(ownerQueue.list());
     if(cached)setReady(true);void sync();
@@ -50,7 +57,7 @@ export function Provider({children}: {children: React.ReactNode}) {
   async function refresh() {
     const a = current.current; if (!a?.session) return;
     const data = await a.request('/v1/mobile/snapshot') as Snapshot;
-    if (current.current !== a) return;
+    if (current.current !== a || !a.session) return;
     setSnapshot(data); await storage.current?.set('snapshot',JSON.stringify(data)); setMessage(''); setOnline(true); onlineRef.current = true;
   }
   async function sync() {
@@ -64,13 +71,48 @@ export function Provider({children}: {children: React.ReactNode}) {
     })().finally(() => { flight.current = null; });
     return flight.current;
   }
-  async function configure(value: string) {
-    const result = normalizeEndpoint(value,__DEV__ || (Platform.OS === 'web' && /localhost|127\.0\.0\.1/.test(value)));
-    await secret.set('endpoint',result); setEndpoint(result);
-    const a = new Api(result,Platform.OS !== 'web',async session => { if(current.current!==a)return;if (session) await secret.set('session',JSON.stringify(session)); else await secret.remove('session'); });
-    current.current = a; setApi(a); return a;
+  async function activatePortal(result:string, acceptLegacy:boolean) {
+    if (current.current?.endpoint === result) return;
+    const native=Platform.OS!=='web';
+    const a=new Api(result,native,async session=>{
+      if(current.current!==a) return;
+      if(session) await secret.set('session',JSON.stringify({...session,portal_endpoint:result}));
+      else await secret.remove('session');
+    });
+    current.current=a;
+    setMessage('');setApi(a);setEndpoint(result);
+    const oldEndpoint=acceptLegacy ? await secret.get('endpoint') : null;
+    const saved=sessionForEndpoint(await secret.get('session'),result,oldEndpoint);
+    if (current.current!==a) return;
+    const revoke=await secret.get('revocation');
+    if(revoke) {
+      try {
+        const pending=JSON.parse(revoke) as {endpoint:string;refresh_token:string};
+        if (pending.endpoint===result && current.current===a) {
+          const previous=new Api(result,native,async()=>{});
+          const session=await previous.request('/v1/auth/refresh','POST',{refresh_token:pending.refresh_token}) as Session;
+          previous.session=session;await previous.request('/v1/auth/logout','POST',{});
+          if (await secret.get('revocation')===revoke) await secret.remove('revocation');
+        }
+      } catch { /* Retry revocation when this portal is next opened. */ }
+    }
+    if (saved && current.current===a) await connect(saved,a);
   }
-  async function login(session: Session) { if (!current.current) throw new Error('Укажите адрес сервера'); await connect(session,current.current); }
+  async function configure(value:string) {
+    const result=Platform.OS==='web' ? browserEndpoint(window.location.href,document.baseURI) : normalizeEndpoint(value);
+    if (Platform.OS!=='web') await secret.set(selectedPortalKey,result);
+    await activatePortal(result,true);
+  }
+  async function changePortal() {
+    if (Platform.OS==='web') return;
+    if (current.current?.session) await logout();
+    current.current=null;queue.current=null;storage.current=null;
+    await secret.remove(selectedPortalKey);
+    setApi(null);setEndpoint('');setSnapshot(null);setEvents([]);setMessage('');
+  }
+  async function login(session:Session,client:Api) {
+    await connect(session,client);
+  }
   async function logout() {
     const a = current.current;
     if (a?.session) {
@@ -83,20 +125,23 @@ export function Provider({children}: {children: React.ReactNode}) {
   async function enqueue(type: EventType,payload: Row): Promise<string> {
     if (!queue.current || !current.current?.session) throw new Error('Сначала войдите в приложение');
     const id = Crypto.randomUUID();
-    await queue.current.add({id,type,client_time:new Date().toISOString(),device_id:device,payload:{...payload,offline:!onlineRef.current},state:'PENDING',attempts:0,nextAttempt:0});
+    const {tenant_id, ...eventPayload} = payload;
+    await queue.current.add({id,type,tenant_id,client_time:new Date().toISOString(),device_id:device,payload:{...eventPayload,offline:!onlineRef.current},state:'PENDING',attempts:0,nextAttempt:0});
     void sync(); return id;
   }
   async function incident(payload:Row,files:Row[]):Promise<string> {
     if(!queue.current || !current.current?.session)throw new Error('Сначала войдите в приложение');
     const id=Crypto.randomUUID(),time=new Date().toISOString();
-    const items:QueuedEvent[]=[{id,type:'INCIDENT_CREATE',client_time:time,device_id:device,payload:{...payload,offline:!onlineRef.current},state:'PENDING',attempts:0,nextAttempt:0},...files.map(file=>({id:Crypto.randomUUID(),type:'UPLOAD' as EventType,client_time:time,device_id:device,payload:{incident_event_key:id,depends_on:id,file},state:'PENDING' as const,attempts:0,nextAttempt:0}))];
+    const {tenant_id,...details}=payload;
+    const items:QueuedEvent[]=[{id,tenant_id,type:'INCIDENT_CREATE',client_time:time,device_id:device,payload:{...details,offline:!onlineRef.current},state:'PENDING',attempts:0,nextAttempt:0},...files.map(file=>({id:Crypto.randomUUID(),tenant_id,type:'UPLOAD' as EventType,client_time:time,device_id:device,payload:{incident_event_key:id,depends_on:id,file},state:'PENDING' as const,attempts:0,nextAttempt:0}))];
     await queue.current.addBatch(items);void sync();return id;
   }
   async function stash(file:Row):Promise<Row> {if(!storage.current)throw new Error('Приложение не подключено');const fileKey='file:'+Crypto.randomUUID();await storage.current.set(fileKey,JSON.stringify(file));return {fileKey,name:file.name,mime:file.mime,size:file.size};}
   async function discard(file:Row):Promise<void> {if(file.fileKey)await storage.current?.remove(file.fileKey);}
   async function openFile(file:Row):Promise<void> {
     const a=current.current;if(!a?.session)throw new Error('Сначала войдите в приложение');
-    const link=await a.request('/v1/files/'+file.id+'/link');const params=new URLSearchParams({space:'mobile',path:link.path,...link.query});
+    const context = file.tenant_id ? {work_tenant:String(file.tenant_id)} : undefined;
+    const link=await a.request('/v1/files/'+file.id+'/link' + (context ? '?'+new URLSearchParams(context) : ''));const params=new URLSearchParams({space:'mobile',path:link.path,...link.query,...context});
     await downloadFile(a.endpoint+'?'+params.toString(),a.session.access_token,file.name,file.mime);
   }
   async function draft(key:string,value?:Row|null):Promise<Row|null> {
@@ -110,12 +155,12 @@ export function Provider({children}: {children: React.ReactNode}) {
     void (async () => {
       try {const network=await Network.getNetworkStateAsync();onlineRef.current=network.isConnected!==false;setOnline(onlineRef.current);}catch {}
       let savedDevice = await secret.get('device'); if (!savedDevice) { savedDevice = Crypto.randomUUID(); await secret.set('device',savedDevice); } setDevice(savedDevice);
-      const url = await secret.get('endpoint') || (Platform.OS === 'web' ? new URL('.',document.baseURI).href : defaultPortal);
-      if (url) {
-        await configure(url);
-        const revoke = await secret.get('revocation');
-        if (revoke) try { const value = JSON.parse(revoke); const previous = new Api(value.endpoint,true,async () => {}); const session = await previous.request('/v1/auth/refresh','POST',{refresh_token:value.refresh_token}) as Session; previous.session = session; await previous.request('/v1/auth/logout','POST',{}); await secret.remove('revocation'); } catch {}
-        const raw = await secret.get('session'); if (raw && current.current) await connect(JSON.parse(raw) as Session,current.current);
+      if (Platform.OS==='web') {
+        const portal=browserEndpoint(window.location.href,document.baseURI);
+        if (alive) await activatePortal(portal,false);
+      } else {
+        const selected=await secret.get(selectedPortalKey);
+        if (alive && selected) await activatePortal(normalizeEndpoint(selected),false);
       }
       if (alive) setReady(true);
     })().catch(error => { setMessage(error.message); setReady(true); });
@@ -123,5 +168,5 @@ export function Provider({children}: {children: React.ReactNode}) {
     const subscription = AppState.addEventListener('change',state => { if (state === 'active') void sync(); });
     return () => { alive = false; clearInterval(timer); subscription.remove(); };
   },[]);
-  return <Context.Provider value={{ready,endpoint,api,snapshot,events,online,syncing,message,device,configure,login,logout,refresh,sync,retry,enqueue,incident,draft,stash,discard,openFile}}>{children}</Context.Provider>;
+  return <Context.Provider value={{ready,endpoint,api,snapshot,events,online,syncing,message,device,configure,changePortal,login,logout,refresh,sync,retry,enqueue,incident,draft,stash,discard,openFile}}>{children}</Context.Provider>;
 }

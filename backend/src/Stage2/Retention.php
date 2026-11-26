@@ -21,6 +21,7 @@ final class Retention
     private function purge(string $tenant,string $cutoff):array
     {
         $counts=[];
+        $counts['closed_market_tickets']=$this->db->run("DELETE FROM cp_market_tickets WHERE tenant_id=? AND status='closed' AND updated_at<?",[$tenant,$cutoff])->rowCount();
         foreach(['mobile_events'=>'created_at','patrol_scans'=>'client_time','attendance_explanations'=>'created_at','policy_receipts'=>'created_at','report_jobs'=>'updated_at']as$table=>$field)$counts[$table]=$this->db->run('DELETE FROM cp_'.$table.' WHERE tenant_id=? AND '.$field.'<?',[$tenant,$cutoff])->rowCount();
 
         $employees=array_column($this->db->all("SELECT id FROM cp_employees WHERE tenant_id=? AND (deleted_at<? OR (status='DISMISSED' AND updated_at<?))",[$tenant,$cutoff,$cutoff]),'id');
@@ -56,7 +57,13 @@ final class Retention
         $statePath=$this->config['storage'].'/retention'.($tenant?'-'.$tenant:'').'.json';$state=is_file($statePath)?Support::decode(file_get_contents($statePath)):[];
         if(!$force&&($state['day']??'')===gmdate('Y-m-d'))return['skipped'=>true,'pending_cleaned'=>$this->unlinkPending($tenant)];
         $lock='choppro:retention:'.$this->config['database']['name'];if((int)$this->db->scalar('SELECT GET_LOCK(?,0)',[$lock])!==1)return['busy'=>true];$cutoff=$this->cutoff();$runs=[];
-        try{foreach($this->db->all('SELECT id FROM cp_tenants WHERE deleted_at IS NULL'.($tenant?' AND id=?':''),$tenant?[$tenant]:[])as$t)$runs[$t['id']]=$this->db->transaction(fn()=>$this->purge($t['id'],$cutoff));$pending=$this->unlinkPending($tenant);Support::atomic($statePath,Support::json(['day'=>gmdate('Y-m-d'),'last_run'=>Support::now(),'years'=>3,'counts'=>$runs]));return['years'=>3,'tenants'=>count($runs),'counts'=>$runs,'files_cleaned'=>$pending];}
+        try{
+            foreach($this->db->all('SELECT id FROM cp_tenants WHERE deleted_at IS NULL'.($tenant?' AND id=?':''),$tenant?[$tenant]:[])as$t)$runs[$t['id']]=$this->db->transaction(fn()=>$this->purge($t['id'],$cutoff));
+            $independentTickets=$tenant ? 0 : $this->db->run("DELETE FROM cp_market_tickets WHERE tenant_id IS NULL AND status='closed' AND updated_at<?",[$cutoff])->rowCount();
+            $pending=$this->unlinkPending($tenant);
+            Support::atomic($statePath,Support::json(['day'=>gmdate('Y-m-d'),'last_run'=>Support::now(),'years'=>3,'counts'=>$runs,'independent_tickets'=>$independentTickets]));
+            return['years'=>3,'tenants'=>count($runs),'counts'=>$runs,'independent_tickets'=>$independentTickets,'files_cleaned'=>$pending];
+        }
         finally{$this->db->run('SELECT RELEASE_LOCK(?)',[$lock]);}
     }
 }

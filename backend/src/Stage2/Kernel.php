@@ -9,7 +9,7 @@ final class Kernel
     {
         $path='/'.trim($path,'/');
         if($method!=='GET')$this->auth->csrf();
-        if($path==='/v1/health'||$path==='/v1/ready')return ['status'=>'ready','version'=>'3.0.0','database'=>$this->db->scalar('SELECT 1')==1?'ok':'error'];
+        if($path==='/v1/health'||$path==='/v1/ready')return ['status'=>'ready','version'=>'4.0.0','database'=>$this->db->scalar('SELECT 1')==1?'ok':'error'];
         if($path==='/v1/auth/login'&&$method==='POST')return $this->auth->login($input);
         if($path==='/v1/auth/mfa/verify'&&$method==='POST'){ $out=$this->auth->verifyMfa($input);if(isset($out['_error']))throw$out['_error'];return$out; }
         if($path==='/v1/auth/otp/request'&&$method==='POST')return $this->auth->requestOtp($input);
@@ -17,8 +17,35 @@ final class Kernel
         if($path==='/v1/auth/refresh'&&$method==='POST')return $this->auth->refresh($input);
         if($path==='/v1/auth/invite'&&$method==='POST'){ $this->auth->limit('invite',10);$dummy=['id'=>null,'tenant_id'=>null,'role'=>'guard','scopes'=>'[]'];return(new Administration(new Resources(new Access($this->db,$dummy),$this->config)))->activateInvite($input); }
         if($path==='/v1/public/jobs'&&$method==='GET')return $this->jobs($query);
+        if ($method === 'GET' && str_starts_with($path, '/v1/public/market/')) {
+            return (new MarketTrust($this->db))->readPublic($path, $query);
+        }
         if(preg_match('~^/v1/public/jobs/([a-f0-9-]+)/apply$~',$path,$m)&&$method==='POST')return $this->applyJob($m[1],$input);
         $u=$this->auth->user();$a=new Access($this->db,$u,$u['role']==='platform_admin'?($query['tenant']??null):null);$r=new Resources($a,$this->config);$admin=new Administration($r);$ops=new Operations($r);
+        if ($path === '/v1/market/reviews' || str_starts_with($path, '/v1/market/reviews/')) {
+            return (new MarketTrust($this->db))->dispatch($a, $method, $path, $input, $query);
+        }
+        if ($path === '/v1/support/tickets' || str_starts_with($path, '/v1/support/tickets/')) {
+            return (new MarketTickets($this->db))->dispatch($a, $method, $path, $input, $query);
+        }
+        if (str_starts_with($path, '/v1/market/')) {
+            $response = (new Marketplace($r))->dispatch($method, $path, $input, $query);
+            if ($response !== null) return $response;
+            throw new Problem(404, 'NOT_FOUND', 'Метод не найден');
+        }
+        if ($u['role'] === 'guard' && !empty($query['work_tenant']) && $method === 'GET'
+            && preg_match('~^/v1/files/[a-f0-9-]+/(link|download)$~', $path)) {
+            $r = (new MarketWorkers($r))->context((string)$query['work_tenant']);
+            $a = $r->access;
+        }
+        if ($path === '/v1/mobile/snapshot' && $method === 'GET') {
+            return (new MarketWorkers($r))->snapshot(isset($query['work_tenant']) ? (string)$query['work_tenant'] : null);
+        }
+        if ($path === '/v1/mobile/events' && $method === 'POST') return (new Mobile($r))->event($input);
+        if ($path === '/v1/mobile/upload' && $method === 'POST') return (new Mobile($r))->upload($input, $files['file'] ?? []);
+        if ($u['role'] === 'guard' && !$a->tenant() && !in_array($path, ['/v1/me', '/v1/auth/logout'], true)) {
+            throw new Problem(403, 'NO_TENANT', 'Рабочие данные доступны после назначения на смену');
+        }
         if(!preg_match('~^/v1/(auth|me|schema|settings|tenants|support|audit|health|retention|worker|search|planner)(?:/|$)~',$path))$r->feature($path==='/v1/compliance-events'?'compliance_tasks':explode('/',trim($path,'/'))[1]);
         if(preg_match('~^/v1/reporting/(timesheet|coverage|patrols|deadlines|incidents|accounting)(/export)?$~',$path,$m)&&$method==='GET'){if(!empty($m[2]))(new Reporting($r))->export($m[1],$query);return(new Reporting($r))->data($m[1],$query);}
         if($path==='/v1/operational-settings'){if($method==='GET'){$a->need('settings.read');return['settings'=>(new OperationalSettings($r))->get(),'version'=>(int)$this->db->scalar('SELECT version FROM cp_tenants WHERE id=?',[$a->tenant()])];}if($method==='POST')return(new OperationalSettings($r))->save($input);}
@@ -34,13 +61,10 @@ final class Kernel
         if(preg_match('~^/v1/files/([a-f0-9-]+)/link$~',$path,$m)&&$method==='GET')return(new Attachments($r))->link($m[1]);
         if(preg_match('~^/v1/incidents/([a-f0-9-]+)/summary$~',$path,$m)&&$method==='GET'){$a->find('incidents',$m[1]);if($u['role']==='customer')return['item'=>null,'updates'=>[]];return['item'=>$this->db->one('SELECT client_time,measures,escalation_status FROM cp_mobile_incidents WHERE tenant_id=? AND incident_id=?',[$a->tenant(),$m[1]]),'updates'=>$this->db->all('SELECT id,description,measures,client_time FROM cp_incident_updates WHERE tenant_id=? AND incident_id=? ORDER BY client_time',[$a->tenant(),$m[1]])];}
         if(preg_match('~^/v1/patrols/([a-f0-9-]+)/scans$~',$path,$m)&&$method==='GET'){$a->find('patrols',$m[1]);return['items'=>$this->db->all('SELECT s.id,s.point_id,p.name point_name,s.status,s.client_time,s.server_time,s.reasons,s.explanation FROM cp_patrol_scans s LEFT JOIN cp_patrol_route_points p ON p.id=s.point_id WHERE s.tenant_id=? AND s.patrol_id=? ORDER BY s.client_time',[$a->tenant(),$m[1]])];}
-        if($path==='/v1/mobile/snapshot'&&$method==='GET')return(new Mobile($r))->snapshot();
-        if($path==='/v1/mobile/events'&&$method==='POST')return(new Mobile($r))->event($input);
-        if($path==='/v1/mobile/upload'&&$method==='POST')return(new Mobile($r))->upload($input,$files['file']??[]);
         if(preg_match('~^/v1/files/([a-f0-9-]+)/review$~',$path,$m)&&$method==='POST')return(new MobileFiles($r))->review($m[1],$input);
         if(preg_match('~^/v1/attendance/([a-f0-9-]+)/explanations$~',$path,$m)&&$method==='GET'){$a->find('attendance',$m[1]);return['items'=>$this->db->all('SELECT id,reason,client_time,created_at FROM cp_attendance_explanations WHERE tenant_id=? AND attendance_id=? ORDER BY created_at',[$a->tenant(),$m[1]])];}
         if($path==='/v1/auth/logout'&&$method==='POST')return $this->auth->logout($u);
-        if($path==='/v1/me'){$tenant=$u['tenant_id']?$this->db->one('SELECT id,name,slug,settings,features FROM cp_tenants WHERE id=?',[$u['tenant_id']]):null;if($tenant){$tenant['settings']=Support::decode($tenant['settings']);$tenant['features']=Support::decode($tenant['features']);}return ['user'=>$a->safe('users',$u),'tenant'=>$tenant,'permissions'=>$a->permissions(),'csrf'=>$_SESSION['csrf']??'','version'=>'3.0.0'];}
+        if($path==='/v1/me'){$tenant=$u['tenant_id']?$this->db->one('SELECT id,name,slug,settings,features FROM cp_tenants WHERE id=?',[$u['tenant_id']]):null;if($tenant){$tenant['settings']=Support::decode($tenant['settings']);$tenant['features']=Support::decode($tenant['features']);}return ['user'=>$a->safe('users',$u),'tenant'=>$tenant,'permissions'=>$a->permissions(),'csrf'=>$_SESSION['csrf']??'','version'=>'4.0.0'];}
         if($path==='/v1/schema'){ $fields=Schema::all();$fields['users']=['name'=>'varchar(200)','email'=>'varchar(200)','phone'=>'varchar(32)','role'=>'varchar(64)','status'=>'varchar(32)','customer_id'=>'char(36)','employee_id'=>'char(36)','scopes'=>'json'];return ['resources'=>array_filter($fields,fn($v,$k)=>$a->allows($k.'.read'),ARRAY_FILTER_USE_BOTH),'names'=>Schema::names(),'labels'=>Schema::labels(),'references'=>Schema::references(),'statuses'=>array_combine(array_keys($fields),array_map([Schema::class,'statuses'],array_keys($fields))),'defaults'=>array_combine(array_keys($fields),array_map([Schema::class,'defaults'],array_keys($fields))),'required'=>array_combine(array_keys($fields),array_map([Schema::class,'required'],array_keys($fields))),'roles'=>array_values(array_unique([...array_keys(Access::ROLES),...array_column($this->db->all('SELECT code FROM cp_roles WHERE tenant_id=? AND deleted_at IS NULL',[$a->tenant()]),'code')]))]; }
         if(preg_match('~^/v1/(licenses|contracts|compliance_tasks|incidents)/([a-f0-9-]+)/files$~',$path,$m)){if($method==='GET')return(new Attachments($r))->listing($m[1],$m[2]);if($method==='POST')return(new Attachments($r))->upload($m[1],$m[2],$files['file']??[]);}
         if(preg_match('~^/v1/files/([a-f0-9-]+)/download$~',$path,$m)&&$method==='GET')(new Attachments($r))->download($m[1],$query);
@@ -110,22 +134,22 @@ final class Kernel
     }
     public function jobs(array $query): array
     {
-        $base="v.status='PUBLISHED' AND v.deleted_at IS NULL AND t.status='ACTIVE' AND t.deleted_at IS NULL AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(t.features,'$.jobs')),'true')<>'false'";$where=$base;$args=[];
-        foreach(['city','schedule','qualification']as$key)if(!empty($query[$key])){$where.=' AND v.'.$key.'=?';$args[]=$query[$key];}
+        $base=Marketplace::OPEN;$where=$base;$args=[];
+        foreach(['city','schedule','qualification','employment_type']as$key)if(!empty($query[$key])){$where.=' AND v.'.$key.'=?';$args[]=$query[$key];}
         if(!empty($query['q'])){$where.=' AND (v.name LIKE ? OR v.description LIKE ? OR t.name LIKE ? OR f.address LIKE ?)';$q='%'.mb_substr((string)$query['q'],0,100).'%';array_push($args,$q,$q,$q,$q);}
         if(!empty($query['salary'])){$where.=' AND v.salary_to>=?';$args[]=max(0,(float)$query['salary']);}
         if(!empty($query['ids'])){$ids=array_values(array_filter(explode(',',(string)$query['ids']),fn($id)=>preg_match('/^[a-f0-9-]{36}$/',$id)));$ids=array_slice($ids,0,100);if(!$ids)$where.=' AND 1=0';else{$where.=' AND v.id IN ('.implode(',',array_fill(0,count($ids),'?')).')';array_push($args,...$ids);}}
         $join=' FROM cp_vacancies v JOIN cp_tenants t ON t.id=v.tenant_id LEFT JOIN cp_facilities f ON f.id=v.facility_id AND f.deleted_at IS NULL AND f.tenant_id=v.tenant_id';
         $total=(int)$this->db->scalar('SELECT COUNT(*)'.$join.' WHERE '.$where,$args);$limit=min(200,max(1,(int)($query['limit']??200)));$page=max(1,(int)($query['page']??1));
         $sort=match($query['sort']??'date'){'salary'=>'v.salary_to DESC','salary_asc'=>'v.salary_from ASC',default=>'v.created_at DESC'};
-        $rows=$this->db->all('SELECT v.id,v.name,v.city,v.salary_from,v.salary_to,v.schedule,v.qualification,v.description,v.pinned_rank,t.name tenant_name,f.name facility_name,f.address,f.lat,f.lng'.$join.' WHERE '.$where.' ORDER BY v.pinned_rank IS NULL,v.pinned_rank,'.$sort.',v.id LIMIT '.$limit.' OFFSET '.(($page-1)*$limit),$args);
+        $rows=$this->db->all('SELECT v.id,v.tenant_id,v.employment_type,v.name,v.city,v.salary_from,v.salary_to,v.schedule,v.qualification,v.description,v.pinned_rank,t.name tenant_name,f.name facility_name,f.address,f.lat,f.lng'.$join.' WHERE '.$where.' ORDER BY v.pinned_rank IS NULL,v.pinned_rank,'.$sort.',v.id LIMIT '.$limit.' OFFSET '.(($page-1)*$limit),$args);
         $facets=$this->db->all('SELECT DISTINCT v.city,v.schedule'.$join.' WHERE '.$base);
         $cities=array_values(array_unique(array_column($facets,'city')));sort($cities);$schedules=array_values(array_unique(array_column($facets,'schedule')));sort($schedules);
         return ['items'=>$rows,'total'=>$total,'page'=>$page,'pages'=>(int)ceil($total/$limit),'cities'=>$cities,'schedules'=>$schedules,'employers'=>(int)$this->db->scalar('SELECT COUNT(DISTINCT v.tenant_id)'.$join.' WHERE '.$where,$args)];
     }
     public function applyJob(string $id,array $input): array
     {
-        $this->auth->limit('job-application',8,600);$v=$this->db->one("SELECT v.id,v.tenant_id FROM cp_vacancies v JOIN cp_tenants t ON t.id=v.tenant_id WHERE v.id=? AND v.status='PUBLISHED' AND v.deleted_at IS NULL AND t.status='ACTIVE' AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(t.features,'$.jobs')),'true')<>'false'",[$id]);if(!$v)throw new Problem(404,'NOT_FOUND','Вакансия недоступна');if(mb_strlen(trim($input['name']??''))<2||!preg_match('/^\+\d{10,15}$/',Support::phone($input['phone']??'')))throw new Problem(422,'APPLICATION_INVALID','Укажите имя и телефон');
+        $this->auth->limit('job-application',8,600);$v=$this->db->one("SELECT v.id,v.tenant_id FROM cp_vacancies v JOIN cp_tenants t ON t.id=v.tenant_id WHERE v.id=? AND " . Marketplace::OPEN,[$id]);if(!$v)throw new Problem(404,'NOT_FOUND','Вакансия недоступна');if(mb_strlen(trim($input['name']??''))<2||!preg_match('/^\+\d{10,15}$/',Support::phone($input['phone']??'')))throw new Problem(422,'APPLICATION_INVALID','Укажите имя и телефон');
         $r=new Resources(new Access($this->db,['id'=>null,'role'=>'tenant_admin','tenant_id'=>$v['tenant_id'],'scopes'=>'[]']),$this->config);$data=$r->normalize('applications',['name'=>$input['name'],'phone'=>$input['phone'],'email'=>$input['email']??null,'message'=>$input['message']??'','vacancy_id'=>$id,'status'=>'NEW']);$row=$r->insert('applications',$data);return ['ok'=>true,'id'=>$row['id']];
     }
     public function dashboard(Access $a,Resources $r): array

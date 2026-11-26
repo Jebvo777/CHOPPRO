@@ -76,8 +76,46 @@ final class DemoData
         $counts['restored']++;
     }
 
+    private function urgentVacancy(): void
+    {
+        $marker='market-urgent-example';
+        if ($this->db->scalar('SELECT name FROM cp_data_migrations WHERE name=?',[$marker])) return;
+        $tenant=Seeder::id('tenant-0');
+        if (!$this->db->scalar('SELECT id FROM cp_users WHERE id=? AND tenant_id=? AND is_demo=1',[Seeder::id('user-0-tenant_admin'),$tenant])) return;
+        $this->db->transaction(function() use ($tenant,$marker) {
+            $id=Seeder::id('vacancy-0-4');
+            $site=Seeder::id('facility-0-4');
+            $vacancy=$this->db->one("SELECT id FROM cp_vacancies WHERE id=? AND tenant_id=? AND facility_id=?
+                AND name='Охранник в бизнес-центр' AND status='PUBLISHED' AND schedule='2/2' AND qualification=5
+                AND salary_from=53000 AND salary_to=70000 AND version=1 AND market_shift_id IS NULL AND deleted_at IS NULL FOR UPDATE",[$id,$tenant,$site]);
+            $demoApplicants=array_map(static fn($i)=>Seeder::id('candidate-0-4-'.$i),range(0,3));
+            $changed=$this->db->scalar('SELECT id FROM cp_applications WHERE vacancy_id=? AND (id NOT IN (?,?,?,?) OR version<>1 OR deleted_at IS NOT NULL) LIMIT 1',[$id,...$demoApplicants]);
+            if ($vacancy && !$changed) {
+                // Use only a genuinely vacant seeded shift. Never move dates or manufacture a slot on upgrade.
+                $ids=[];
+                for ($post=12;$post<=14;++$post) for ($day=0;$day<=3;++$day) for ($slot=0;$slot<2;++$slot) {
+                    $ids[]=Seeder::id("shift-0-$post-$day-$slot");
+                }
+                $in=implode(',',array_fill(0,count($ids),'?'));
+                $shift=$this->db->scalar("SELECT s.id FROM cp_shifts s JOIN cp_posts p ON p.id=s.post_id AND p.tenant_id=s.tenant_id
+                    JOIN cp_facilities f ON f.id=p.facility_id AND f.tenant_id=p.tenant_id
+                    WHERE s.id IN ($in) AND s.tenant_id=? AND f.id=? AND f.status='ACTIVE' AND f.deleted_at IS NULL
+                    AND p.status='ACTIVE' AND p.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status='UNFILLED'
+                    AND s.published=1 AND s.starts_at>DATE_ADD(UTC_TIMESTAMP(),INTERVAL 6 HOUR)
+                    AND NOT EXISTS (SELECT 1 FROM cp_assignments a WHERE a.shift_id=s.id AND a.deleted_at IS NULL AND a.status IN ('ASSIGNED','CONFIRMED'))
+                    ORDER BY s.starts_at DESC,s.id LIMIT 1",[...$ids,$tenant,$site]);
+                if ($shift) $this->db->run("UPDATE cp_vacancies SET employment_type='URGENT',market_shift_id=?,
+                    name='Охранник на срочную смену',schedule='Одна смена',salary_from=4200,salary_to=4200,
+                    description='Контроль доступа на объект и обход территории по маршрутному листу. Оплата за одну смену.',
+                    updated_at=UTC_TIMESTAMP(),version=version+1 WHERE id=? AND version=1",[$shift,$id]);
+            }
+            $this->db->run('INSERT IGNORE INTO cp_data_migrations(name,applied_at) VALUES(?,UTC_TIMESTAMP())',[$marker]);
+        });
+    }
+
     public function upgrade():void
     {
+        if ($this->config['demo']) $this->urgentVacancy();
         if(!$this->config['demo']||$this->db->scalar("SELECT COUNT(*) FROM cp_data_migrations WHERE name='workspace-6'"))return;
         $this->db->transaction(function(){
             $platform=new Platform($this->db,$this->config);$seeder=new Seeder($this->db,$this->config);

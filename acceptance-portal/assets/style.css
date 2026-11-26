@@ -119,3 +119,49 @@ a:hover { color: var(--cp-hover); }
   .data-table tr > :first-child { padding-left: 18px; }
   .data-table tr > :last-child { padding-right: 18px; }
 }
+
+.demo-launches {
+  display: block;
+  margin: 0;
+  padding: 26px 28px 30px;
+  border: 0;
+  border-bottom: 1px solid var(--cp-line);
+  border-radius: 0;
+}
+.cabinet-heading, .cabinet-card { display: flex; align-items: center; }
+.cabinet-heading { justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.cabinet-heading h2 { margin: 0; font-size: clamp(20px, 2vw, 28px); color: var(--cp-heading); }
+.ranking-link .portal-icon, .cabinet-arrow .portal-icon { width: 15px; height: 15px; vertical-align: middle; }
+.ranking-link { padding: 10px 2px; font-weight: 600; text-underline-offset: 4px; }
+.cabinet-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.cabinet-card {
+  position: relative;
+  gap: 14px;
+  padding: 20px 30px 20px 18px;
+  border: 1px solid var(--cp-line);
+  border-radius: 16px;
+  text-decoration: none;
+  background: #f7faff;
+  color: var(--cp-heading);
+}
+.cabinet-card:hover, .cabinet-card:focus-visible { background: #eef5ff; border-color: var(--cp-accent); }
+.cabinet-symbol {
+  display: grid; place-items: center; flex: none;
+  width: 44px; height: 44px; border-radius: 12px;
+  background: #e2edff; color: #164f9f;
+}
+.cabinet-card:nth-child(2) .cabinet-symbol { background: #ddf3ed; color: #106451; }
+.cabinet-card:nth-child(3) .cabinet-symbol { background: #fff0d9; color: #82500c; }
+.cabinet-symbol .portal-icon { width: 23px; height: 23px; }
+.cabinet-copy { display: grid; gap: 5px; }
+.cabinet-copy strong { font-size: 18px; line-height: 1.25; }
+.cabinet-copy > span { font-size: 14px; line-height: 1.45; color: var(--cp-muted); }
+.cabinet-arrow { position: absolute; top: 12px; right: 13px; color: var(--cp-muted); }
+@media (max-width: 920px) {
+  .cabinet-grid { grid-template-columns: 1fr; gap: 8px; }
+  .demo-launches { padding: 16px 18px 20px; }
+  .cabinet-card { padding: 13px 32px 13px 14px; }
+}
+@media (max-width: 520px) {
+  .cabinet-heading { align-items: flex-start; flex-direction: column; gap: 0; margin-bottom: 6px; }
+}

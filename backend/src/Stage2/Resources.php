@@ -114,6 +114,22 @@ final class Resources
             if(in_array($kind,['service_types','compliance_rules'],true)||($kind==='contract_templates'&&(int)$old['published']))throw new Problem(409,'IMMUTABLE_VERSION','Создайте новую версию справочника');
             if($kind==='mobile_policies'&&$old['status']==='PUBLISHED')throw new Problem(409,'IMMUTABLE_VERSION','Создайте новую версию правил');
             $data=$this->normalize($kind,$input,$old);
+            if ($kind==='applications' && $this->db()->scalar('SELECT application_id FROM cp_market_candidates WHERE application_id=?',[$id])) {
+                throw new Problem(405,'ACTION_REQUIRED','Примите решение в разделе откликов маркета');
+            }
+            if ($kind==='vacancies' && ($old['market_shift_id'] || $this->db()->scalar('SELECT application_id FROM cp_market_candidates WHERE vacancy_id=? LIMIT 1',[$id]))) {
+                if (isset($data['facility_id']) && $data['facility_id']!==$old['facility_id']) {
+                    throw new Problem(409,'VACANCY_SITE_FIXED','Для другого объекта создайте новую вакансию');
+                }
+                if ($old['status']==='CLOSED' && isset($data['status']) && $data['status']!=='CLOSED') {
+                    throw new Problem(409,'VACANCY_CLOSED','Для нового подбора создайте новую вакансию');
+                }
+            }
+            if ($kind==='shifts' && $this->db()->scalar('SELECT id FROM cp_vacancies WHERE market_shift_id=? AND deleted_at IS NULL LIMIT 1',[$id])) {
+                foreach (['post_id','starts_at','ends_at'] as $key) {
+                    if (isset($data[$key]) && $data[$key]!==$old[$key]) throw new Problem(409,'MARKET_SHIFT_FIXED','Отмените связанную смену и опубликуйте новую с верными условиями');
+                }
+            }
             if($kind==='reports'){
                 $hasPublication=(int)$old['published']||(bool)$this->db()->scalar('SELECT id FROM cp_report_versions WHERE report_id=? AND tenant_id=? LIMIT 1',[$id,$old['tenant_id']]);
                 if($hasPublication)foreach(['facility_id','customer_id']as$key)if(array_key_exists($key,$data)&&$data[$key]!==$old[$key])throw new Problem(409,'REPORT_SCOPE_IMMUTABLE','Для другого объекта или заказчика создайте отдельный отчёт');
@@ -134,7 +150,11 @@ final class Resources
             if($kind==='contracts')$this->insert('contract_versions',['name'=>$old['name'].' / v'.$old['version'],'contract_id'=>$id,'snapshot'=>$this->auditSafe($old),'actor_id'=>$this->access->user['id']]);
             if($kind==='posts'&&isset($data['instruction'])&&$data['instruction']!==$old['instruction']){ $revision=(int)$old['instruction_version']+1;$this->write('posts',$id,['instruction_version'=>$revision]);$this->insert('instructions',['name'=>'Инструкция: '.$old['name'],'post_id'=>$id,'text'=>$data['instruction'],'revision'=>$revision,'author_id'=>$this->access->user['id']]); }
             if($kind==='personal_cards'&&($data['status']??'')!==$old['status'])(new Extensions($this))->card(array_replace($old,$data));
-            if($kind==='employees'&&($data['status']??'')==='DISMISSED'){ $this->db()->run("UPDATE cp_users SET status='DISMISSED' WHERE employee_id=? AND tenant_id=?",[$id,$this->access->tenant()]);$this->db()->run('UPDATE cp_sessions s JOIN cp_users u ON s.user_id=u.id SET s.revoked_at=UTC_TIMESTAMP() WHERE u.employee_id=? AND u.tenant_id=?',[$id,$this->access->tenant()]); }
+            if ($kind==='employees' && ($data['status']??'')==='DISMISSED') {
+                $this->db()->run('UPDATE cp_sessions s JOIN cp_users u ON s.user_id=u.id SET s.revoked_at=UTC_TIMESTAMP() WHERE u.employee_id=? AND u.tenant_id=?',[$id,$this->access->tenant()]);
+                (new MarketWorkers($this))->releaseHome($id);
+                $this->db()->run("UPDATE cp_users SET status='DISMISSED' WHERE employee_id=? AND tenant_id=?",[$id,$this->access->tenant()]);
+            }
             if($kind==='roles')$this->db()->run('UPDATE cp_sessions s JOIN cp_users u ON u.id=s.user_id SET s.revoked_at=UTC_TIMESTAMP() WHERE u.tenant_id=? AND u.role=?',[$this->access->tenant(),$old['code']]);
             $this->access->audit($kind.'.updated',$kind,$id,['old'=>$this->auditSafe($old),'new'=>$this->auditSafe($data)]);
             return $this->access->safe($kind,$this->access->find($kind,$id,false));
@@ -150,6 +170,12 @@ final class Resources
     public function remove(string $kind,string $id): array
     {
         $this->access->need($kind.'.delete');if(in_array($kind,self::IMMUTABLE,true))throw new Problem(405,'IMMUTABLE','Исторические события не удаляются');$old=$this->access->find($kind,$id,false);
+        if ($kind==='applications' && $this->db()->scalar('SELECT application_id FROM cp_market_candidates WHERE application_id=?',[$id])) {
+            throw new Problem(405,'ACTION_REQUIRED','Для отклика доступно решение работодателя');
+        }
+        if ($kind==='vacancies' && $this->db()->scalar('SELECT application_id FROM cp_market_candidates WHERE vacancy_id=? LIMIT 1',[$id])) {
+            throw new Problem(409,'VACANCY_IN_USE','Закройте вакансию, чтобы сохранить отклики и переписку');
+        }
         if($kind==='contracts'&&($old['legal_hold_until']??'')>=gmdate('Y-m-d'))throw new Problem(409,'LEGAL_HOLD','Договор находится на обязательном хранении до '.$old['legal_hold_until']);
         if($kind==='facilities'&&$this->db()->scalar("SELECT COUNT(*) FROM cp_shifts s JOIN cp_posts p ON p.id=s.post_id WHERE p.facility_id=? AND s.deleted_at IS NULL AND s.ends_at>UTC_TIMESTAMP() AND s.status<>'CANCELLED'",[$id]))throw new Problem(409,'ACTIVE_SHIFTS','Сначала отмените будущие смены объекта');
         $this->write($kind,$id,['deleted_at'=>Support::now()]);$this->access->audit($kind.'.deleted',$kind,$id,['old'=>$this->auditSafe($old)]);return ['ok'=>true];

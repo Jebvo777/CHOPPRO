@@ -35,6 +35,9 @@ final class Migrator
                 $restored['demo_files']=$demo->restoreDemoFiles();
             }
             (new MobileUpgrade($this->db,$this->config))->apply();
+            if ($seed && $this->config['demo']) {
+                (new MarketTrustDemo($this->db))->install();
+            }
             $version=(int)$this->db->scalar('SELECT COALESCE(MAX(version),0) FROM cp_schema_migrations');
             Support::atomic($this->config['storage'].'/schema.json',Support::json(['version'=>$version,'updated_at'=>Support::now()]));
             return ['version'=>$version,'migrations'=>$changes,'seeded'=>$seeded,'tenants'=>(int)$this->db->scalar('SELECT COUNT(*) FROM cp_tenants'),'employees'=>(int)$this->db->scalar('SELECT COUNT(*) FROM cp_employees'),'shifts'=>(int)$this->db->scalar('SELECT COUNT(*) FROM cp_shifts')]+$restored;

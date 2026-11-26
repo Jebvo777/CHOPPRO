@@ -29,6 +29,12 @@ final class Mobile
     private static function canonical(mixed $value):mixed{if(is_array($value)){if(!array_is_list($value))ksort($value);foreach($value as$key=>$part)$value[$key]=self::canonical($part);}return$value;}
     public function event(array $input):array
     {
+        $tenant=(string)($input['tenant_id']??$input['payload']['tenant_id']??$this->r->access->user['tenant_id']??'');
+        $context=(new MarketWorkers($this->r))->context($tenant);
+        return (new self($context))->recordEvent($input);
+    }
+    private function recordEvent(array $input):array
+    {
         $a=$this->guard();$key=(string)($input['id']??'');$type=(string)($input['type']??'');$p=$input['payload']??[];$device=(string)($input['device_id']??'');
         if(!preg_match('/^[a-f0-9-]{36}$/',$key)||!is_array($p)||strlen($device)<5||strlen($device)>100)throw new Problem(422,'EVENT_INVALID','Некорректная запись устройства');
         try{$time=(new \DateTimeImmutable((string)($input['client_time']??'')))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');}catch(\Throwable){throw new Problem(422,'TIME_INVALID','Некорректное время устройства');}
@@ -111,6 +117,12 @@ final class Mobile
         $a=$this->guard();$row=$a->find('attendance',(string)($p['attendance_id']??''));$reason=trim((string)($p['reason']??''));if($row['status']!=='REQUIRES_REVIEW'||mb_strlen($reason)<10||mb_strlen($reason)>5000)throw new Problem(422,'EXPLANATION_INVALID','Опишите обстоятельства спорной отметки');$id=Support::uuid();$this->r->db()->run('INSERT INTO cp_attendance_explanations(id,tenant_id,attendance_id,user_id,employee_id,reason,client_time,created_at)VALUES(?,?,?,?,?,?,?,?)',[$id,$a->tenant(),$row['id'],$a->user['id'],$row['employee_id'],$reason,$time,Support::now()]);$a->audit('attendance.explained','attendance',$row['id'],['explanation_id'=>$id]);return['id'=>$id,'ok'=>true];
     }
     public function upload(array $input,array $file):array
+    {
+        $tenant=(string)($input['tenant_id']??$this->r->access->user['tenant_id']??'');
+        $context=(new MarketWorkers($this->r))->context($tenant);
+        return (new self($context))->uploadInContext($input,$file);
+    }
+    private function uploadInContext(array $input,array $file):array
     {
         $a=$this->guard();$a->need('incidents.attach');$key=(string)($input['event_key']??'');if(!preg_match('/^[a-f0-9-]{36}$/',$key))throw new Problem(422,'UPLOAD_INVALID','Некорректный ключ вложения');$event=$this->r->db()->one("SELECT response FROM cp_mobile_events WHERE tenant_id=? AND user_id=? AND event_key=? AND event_type='INCIDENT_CREATE'",[$a->tenant(),$a->user['id'],$input['incident_event_key']??'']);if(!$event)throw new Problem(409,'INCIDENT_NOT_SYNCED','Сначала отправьте происшествие');$incident=Support::decode($event['response']);$a->find('incidents',$incident['id']);
         return(new MobileFiles($this->r))->upload($incident['id'],$key,$file);

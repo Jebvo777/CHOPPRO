@@ -1,0 +1,61 @@
+CREATE TABLE IF NOT EXISTS cp_market_reviews (
+    id CHAR(36) PRIMARY KEY,
+    assignment_id CHAR(36) NOT NULL,
+    tenant_id CHAR(36) NOT NULL,
+    guard_user_id CHAR(36) NOT NULL,
+    kind ENUM('org','guard') NOT NULL,
+    author_id CHAR(36),
+    score TINYINT UNSIGNED NOT NULL,
+    body TEXT NOT NULL,
+    status ENUM('published','hidden') NOT NULL DEFAULT 'published',
+    moderation_reason VARCHAR(500),
+    moderated_by CHAR(36),
+    moderated_at DATETIME,
+    is_demo TINYINT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uq_market_review_side(assignment_id,kind),
+    KEY ix_market_review_org(kind,status,tenant_id,created_at),
+    KEY ix_market_review_guard(kind,status,guard_user_id,created_at),
+    KEY ix_market_review_rank(kind,status,created_at),
+    FOREIGN KEY(assignment_id) REFERENCES cp_assignments(id) ON DELETE CASCADE,
+    FOREIGN KEY(tenant_id) REFERENCES cp_tenants(id) ON DELETE CASCADE,
+    FOREIGN KEY(guard_user_id) REFERENCES cp_users(id) ON DELETE CASCADE,
+    FOREIGN KEY(author_id) REFERENCES cp_users(id) ON DELETE SET NULL,
+    FOREIGN KEY(moderated_by) REFERENCES cp_users(id) ON DELETE SET NULL,
+    CHECK (score BETWEEN 1 AND 5)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS cp_market_tickets (
+    id CHAR(36) PRIMARY KEY,
+    requester_id CHAR(36),
+    tenant_id CHAR(36),
+    assignment_id CHAR(36),
+    category ENUM('technical','legal') NOT NULL,
+    subject VARCHAR(160) NOT NULL,
+    status ENUM('open','in_progress','closed') NOT NULL DEFAULT 'open',
+    request_key VARCHAR(64),
+    is_demo TINYINT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE KEY uq_market_ticket_request(requester_id,request_key),
+    KEY ix_market_ticket_requester(requester_id,updated_at),
+    KEY ix_market_ticket_queue(status,category,updated_at),
+    FOREIGN KEY(requester_id) REFERENCES cp_users(id) ON DELETE SET NULL,
+    FOREIGN KEY(tenant_id) REFERENCES cp_tenants(id) ON DELETE SET NULL,
+    FOREIGN KEY(assignment_id) REFERENCES cp_assignments(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS cp_market_ticket_messages (
+    id CHAR(36) PRIMARY KEY,
+    sequence_no BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE,
+    ticket_id CHAR(36) NOT NULL,
+    author_id CHAR(36),
+    is_staff TINYINT NOT NULL,
+    body TEXT NOT NULL,
+    request_key VARCHAR(64),
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uq_market_ticket_message(ticket_id,author_id,request_key),
+    KEY ix_market_ticket_thread(ticket_id,sequence_no),
+    FOREIGN KEY(ticket_id) REFERENCES cp_market_tickets(id) ON DELETE CASCADE,
+    FOREIGN KEY(author_id) REFERENCES cp_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

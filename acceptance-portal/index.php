@@ -52,8 +52,27 @@ $diagramFiles = array_filter($catalog->files(), static fn($entry, $path) => str_
 <div class="sync-notice" data-sync-notice hidden>В GitHub появилась новая версия. <a href="<?=e($_SERVER['REQUEST_URI'] ?? './')?>" data-load-version>Открыть актуальную</a></div>
 <?php if ($status['error']): ?><div class="warning"><?=e($status['error'])?> Данные на <?=e(display_date($status['synced_at']))?>. Следующая проверка: <?=e(display_date($status['next_check_at']))?>.</div><?php endif; ?>
 <?php if (!$repository->config['branch'] && $status['branch'] === ($repository->config['transition_branch'] ?? '')): ?><div class="sync-notice">Источник — ветка <?=e($status['branch'])?>. После слияния изменений портал автоматически перейдет на основную ветку GitHub.</div><?php endif; ?>
-<?php if(defined('CHOPPRO_RELEASE_ROOT')): $releaseManifest=json_decode(file_get_contents(CHOPPRO_RELEASE_ROOT.'/site-release.json'),true); ?>
-<section class="demo-launches"><div><strong>Демо приложений</strong><p>Отдельные приложения с общей БД</p></div><div class="toolbar"><?php foreach($releaseManifest['demos']??[] as $demo): ?><a class="btn primary" href="<?=e(CHOPPRO_HOST_BASE.'/demo.php?app='.$demo['app'])?>" target="_blank" rel="noopener"><?=e($demo['title'])?> ↗</a><?php endforeach; ?><a class="btn" href="<?=e(CHOPPRO_HOST_BASE.'/control.php#database')?>"><?=portal_icon('refresh')?> Актуализировать БД</a></div></section>
+<?php if (defined('CHOPPRO_RELEASE_ROOT')):
+    $releaseManifest = json_decode(file_get_contents(CHOPPRO_RELEASE_ROOT.'/site-release.json'), true);
+    $demoEntry = CHOPPRO_HOST_BASE.'/demo.php?app=';
+?>
+<section class="demo-launches" aria-labelledby="cabinet-heading">
+    <div class="cabinet-heading">
+        <h2 id="cabinet-heading">Демо приложений</h2>
+        <a class="ranking-link" href="<?=e($demoEntry.'jobs#ranking')?>">Публичный рейтинг <?=portal_icon('external')?></a>
+    </div>
+    <div class="cabinet-grid">
+        <?php foreach ($releaseManifest['demos'] ?? [] as $demo):
+            if (!empty($demo['legacy'])) continue;
+        ?>
+        <a class="cabinet-card" href="<?=e($demoEntry.$demo['app'])?>" target="_blank" rel="noopener">
+            <span class="cabinet-symbol"><?=portal_icon($demo['icon'] ?? 'layout')?></span>
+            <span class="cabinet-copy"><strong><?=e($demo['title'])?></strong><span><?=e($demo['description'] ?? '')?></span></span>
+            <span class="cabinet-arrow"><?=portal_icon('external')?></span>
+        </a>
+        <?php endforeach; ?>
+    </div>
+</section>
 <?php endif; ?>
 <div class="layout">
 <aside class="sidebar" aria-label="Разделы портала">
@@ -68,6 +87,7 @@ $diagramFiles = array_filter($catalog->files(), static fn($entry, $path) => str_
 <?php if ($type === 'overview'): ?>
 <div class="toolbar section">
     <a class="btn primary" href="<?=e(nav_url('builds'))?>">Мобильные архивы</a>
+    <?php if (defined('CHOPPRO_HOST_BASE')): ?><a class="btn" href="<?=e(CHOPPRO_HOST_BASE.'/control.php#database')?>"><?=portal_icon('refresh')?> Актуализировать БД</a><?php endif; ?>
 </div>
 <section class="section"><div class="grid">
 <div class="card"><div class="metric"><?=count($catalog->documents)?></div><div>документов в GitHub</div></div>

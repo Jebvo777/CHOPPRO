@@ -10,13 +10,17 @@ final class Operations
         return $this->r->db()->transaction(function()use($input,$a){
             $data=$this->r->normalize('assignments',$input);
             $shift=$a->find('shifts',$data['shift_id'],false);$post=$a->reference('posts',$shift['post_id']);$facility=$a->reference('facilities',$post['facility_id']);
+            MarketWorkers::preventOverlap($this->r->db(),$data['employee_id'],$a->tenant(),$shift['starts_at'],$shift['ends_at']);
             $a->reference('employees',$data['employee_id']);$employee=$this->r->db()->one('SELECT * FROM cp_employees WHERE id=? FOR UPDATE',[$data['employee_id']]);$shift=$this->r->db()->one('SELECT * FROM cp_shifts WHERE id=? FOR UPDATE',[$shift['id']]);
             if($employee['status']!=='ACTIVE'||$post['status']!=='ACTIVE'||$facility['status']!=='ACTIVE'||$shift['status']==='CANCELLED')throw new Problem(422,'ASSIGNMENT_UNAVAILABLE','Сотрудник, пост и объект должны быть активны');
             $issues=[];
             if((int)$employee['qualification']<(int)$post['qualification'])$issues[]='Разряд сотрудника ниже требований поста';
-            $overlap=$this->r->db()->scalar("SELECT COUNT(*) FROM cp_assignments a JOIN cp_shifts s ON s.id=a.shift_id WHERE a.tenant_id=? AND a.employee_id=? AND a.deleted_at IS NULL AND a.status IN ('ASSIGNED','CONFIRMED') AND s.status<>'CANCELLED' AND s.starts_at<? AND s.ends_at>?",[$a->tenant(),$employee['id'],$shift['ends_at'],$shift['starts_at']]);
+            $overlap=$this->r->db()->scalar("SELECT a.id FROM cp_assignments a JOIN cp_shifts s ON s.id=a.shift_id
+                WHERE a.tenant_id=? AND a.employee_id=? AND a.deleted_at IS NULL AND a.status IN ('ASSIGNED','CONFIRMED')
+                AND s.deleted_at IS NULL AND s.status<>'CANCELLED' AND s.starts_at<? AND s.ends_at>? LIMIT 1 FOR UPDATE",
+                [$a->tenant(),$employee['id'],$shift['ends_at'],$shift['starts_at']]);
             if($overlap)$issues[]='Назначение пересекается с другой сменой';
-            $count=(int)$this->r->db()->scalar("SELECT COUNT(*) FROM cp_assignments WHERE shift_id=? AND deleted_at IS NULL AND status IN ('ASSIGNED','CONFIRMED')",[$shift['id']]);
+            $count=count($this->r->db()->all("SELECT id FROM cp_assignments WHERE shift_id=? AND deleted_at IS NULL AND status IN ('ASSIGNED','CONFIRMED') FOR UPDATE",[$shift['id']]));
             if($count>=(int)$post['headcount'])throw new Problem(409,'SHIFT_FILLED','Все места смены уже заняты');
             if($issues){$a->need('assignments.override');if(mb_strlen(trim($input['override_reason']??''))<5)throw new Problem(409,'ASSIGNMENT_CONFLICT',implode('. ',$issues),['issues'=>$issues]);}
             $data['status']='ASSIGNED';$data['confirmed_at']=null;$row=$this->r->insert('assignments',$data);
@@ -64,6 +68,7 @@ final class Operations
             if($startUtc<=Support::now())throw new Problem(422,'SHIFT_PAST','Выберите будущий день');
             if($this->r->db()->scalar("SELECT COUNT(*) FROM cp_shifts WHERE tenant_id=? AND post_id=? AND starts_at=? AND id<>? AND status<>'CANCELLED' AND deleted_at IS NULL",[$a->tenant(),$old['post_id'],$startUtc,$id]))throw new Problem(409,'SHIFT_DUPLICATE','На посту уже есть смена с этим временем начала');
             $employees=$this->r->db()->all("SELECT e.id FROM cp_employees e JOIN cp_assignments a ON a.employee_id=e.id WHERE a.shift_id=? AND a.status IN ('ASSIGNED','CONFIRMED') AND a.deleted_at IS NULL ORDER BY e.id FOR UPDATE",[$id]);
+            foreach ($employees as $employee) MarketWorkers::preventOverlap($this->r->db(),$employee['id'],$a->tenant(),$startUtc,$endUtc,false,$id);
             foreach($employees as$employee)if($this->r->db()->scalar("SELECT COUNT(*) FROM cp_assignments a JOIN cp_shifts s ON s.id=a.shift_id WHERE a.employee_id=? AND a.tenant_id=? AND a.shift_id<>? AND a.deleted_at IS NULL AND a.status IN ('ASSIGNED','CONFIRMED') AND s.deleted_at IS NULL AND s.status<>'CANCELLED' AND s.starts_at<? AND s.ends_at>?",[$employee['id'],$a->tenant(),$id,$endUtc,$startUtc]))throw new Problem(409,'ASSIGNMENT_CONFLICT','Назначенный сотрудник занят в выбранное время');
             $row=$this->r->update('shifts',$id,['version'=>$old['version'],'starts_at'=>$startUtc.'Z','ends_at'=>$endUtc.'Z']);
             $a->audit('shift.rescheduled','shifts',$id,['from'=>$old['starts_at'],'to'=>$startUtc]);return$row;
