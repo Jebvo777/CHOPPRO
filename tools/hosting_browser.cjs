@@ -11,14 +11,15 @@ if(!password)throw new Error('Set CHOPPRO_UI_TEST_PASSWORD for the disposable te
  const api=async(p,method='GET',data={},space='admin',tenant='')=>page.evaluate(async({p,method,data,space,tenant})=>{const csrf=(await(await fetch('/demo-api.php?space='+space+'&path=/v1/csrf')).json()).csrf;const r=await fetch('/demo-api.php?space='+space+'&path=/v1/'+p+(tenant?'&tenant='+tenant:''),{method,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},...(method==='GET'?{}:{body:JSON.stringify(data)})});return{status:r.status,data:await r.json()};},{p,method,data,space,tenant});
  const login = async app => {
   await page.goto(origin+'/demo.php?app='+app);
-  if (app === 'client') {
-   await page.locator('input[name=email]').fill('customer@obereg.example');
-   await page.locator('input[name=password]').fill(password);
-  } else {
-   const role = app === 'platform' ? 'owner' : 'employer';
+  if (app === 'admin') {
    await page.locator('#login-hint').filter({hasText:'Данные демо-аккаунта заполнены'}).waitFor();
-   assert(await page.locator('input[name=email]').inputValue() === role+'@showcase.choppro.example', 'Demo role prefilled');
+   assert(await page.locator('input[name=email]').inputValue() === 'employer@showcase.choppro.example', 'Demo employer prefilled');
    assert(!!await page.locator('input[name=password]').inputValue(), 'Demo password prefilled');
+  } else {
+   // The platform health check runs the maintenance worker with the private test administrator.
+   const account = app === 'platform' ? 'platform@choppro.example' : 'customer@obereg.example';
+   await page.locator('input[name=email]').fill(account);
+   await page.locator('input[name=password]').fill(password);
   }
   await page.getByRole('button',{name:'Войти в систему'}).click();
   if (app !== 'client') await page.getByRole('button',{name:'Подтвердить вход'}).click();

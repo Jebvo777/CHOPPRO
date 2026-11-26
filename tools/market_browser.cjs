@@ -15,8 +15,14 @@ const ticketName = 'Вопрос о смене · ' + unique;
 
 async function webLogin(page, cabinet, email) {
   await page.goto(origin + '/demo.php?app=' + cabinet);
-  await page.locator('input[name=email]').fill(email);
-  await page.locator('input[name=password]').fill(password);
+  if (cabinet === 'platform') {
+    await page.locator('#login-hint').filter({hasText:'Данные демо-аккаунта заполнены'}).waitFor();
+    assert.equal(await page.locator('input[name=email]').inputValue(), 'owner@showcase.choppro.example');
+    assert.ok(await page.locator('input[name=password]').inputValue(), 'Demo owner password prefilled');
+  } else {
+    await page.locator('input[name=email]').fill(email);
+    await page.locator('input[name=password]').fill(password);
+  }
   await page.getByRole('button', {name:'Войти в систему'}).click();
   await page.getByRole('button', {name:'Подтвердить вход'}).click();
   await page.locator('.sidebar').waitFor();
@@ -165,7 +171,7 @@ async function checkPublicReputation(page) {
     await guardApply(guard);
     await hire(employer, vacancyId);
     await checkCalendar(guard);
-    await webLogin(owner, 'platform', 'platform@choppro.example');
+    await webLogin(owner, 'platform');
     await checkSupport(employer, owner);
     await checkPublicReputation(publicPage);
     assert.deepEqual(errors, []);
