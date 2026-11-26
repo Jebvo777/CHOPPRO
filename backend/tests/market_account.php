@@ -28,7 +28,43 @@ try {
     $demoId = Seeder::id('showcase-login-employer');
     $record = $db->one('SELECT * FROM cp_users WHERE id=?', [$demoId]);
     $assert($record && (int)$record['is_demo'] === 1 && password_verify($employer['password'], $record['password_hash']), 'The showcase account uses ordinary password verification');
-    $session = $demo->auth->issue($record);
+    $start = static fn(array $account): array => $demo->auth->login(['login'=>$account['email'], 'password'=>$account['password']]);
+    $confirm = static fn(array $challenge, ?string $code=null): array => $demo->auth->verifyMfa([
+        'challenge_id'=>$challenge['challenge_id'], 'code'=>$code ?? $challenge['demo_code'],
+    ]);
+    $reject = static function (callable $call, string $expected) use ($assert): void {
+        try {
+            $out = $call();
+            if (isset($out['_error'])) throw $out['_error'];
+        } catch (Problem $error) {
+            $assert($error->codeName === $expected, 'Expected '.$expected.' but got '.$error->codeName);
+            return;
+        }
+        throw new RuntimeException('Expected '.$expected);
+    };
+    $reject(fn()=>$start(['email'=>$employer['email'], 'password'=>'']), 'INVALID_LOGIN');
+    $first = $start($employer);
+    $second = $start($employer);
+    $assert($first['challenge_id'] !== $second['challenge_id'] && $first['demo_code'] !== $second['demo_code']
+        && !$first['setup_required'] && !isset($first['secret']) && preg_match('/^[0-9]{6}$/D', $first['demo_code']),
+        'Parallel demo logins receive separate confirmations');
+    $reject(fn()=>$confirm($first, $second['demo_code']), 'INVALID_MFA');
+    $session = $confirm($first);
+    $parallel = $confirm($second);
+    $assert($session['user']['id'] === $demoId && $parallel['user']['id'] === $demoId && $session['access_token'] !== $parallel['access_token'],
+        'Two concurrent visitors can confirm independent sign-ins for the same public role');
+    $reject(fn()=>$confirm($first), 'CHALLENGE_EXPIRED');
+    $expired = $start($employer);
+    $db->run('UPDATE cp_challenges SET expires_at=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND) WHERE id=?', [$expired['challenge_id']]);
+    $reject(fn()=>$confirm($expired), 'CHALLENGE_EXPIRED');
+    $spent = $start($employer);
+    $wrongCode = str_pad((string)(((int)$spent['demo_code'] + 1) % 1000000), 6, '0', STR_PAD_LEFT);
+    for ($i=0; $i<5; $i++) $reject(fn()=>$confirm($spent, $wrongCode), 'INVALID_MFA');
+    $reject(fn()=>$confirm($spent), 'CHALLENGE_EXPIRED');
+    $foreign = $start($employer);
+    $db->run('UPDATE cp_challenges SET user_id=? WHERE id=?', [Seeder::id('user-0-tenant_admin'), $foreign['challenge_id']]);
+    $reject(fn()=>$confirm($foreign), 'INVALID_LOGIN');
+    $beforeMixed = $start($owner['owner']);
     $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer '.$session['access_token'];
     foreach ([['GET', '/v1/backups'], ['POST', '/v1/users']] as [$method, $path]) {
         try {
@@ -48,6 +84,7 @@ try {
     $assert($defaults($demo, 'client') === [] && array_keys($defaults($demo, 'mobile')) === ['guard'], 'A manually changed showcase password is never replaced or suggested');
     $db->run('UPDATE cp_users SET is_demo=0 WHERE id=?', [Seeder::id('user-1-hr')]);
     $assert($defaults($demo, 'platform') === [] && $defaults($demo, 'client') === [], 'A mixed database cannot offer privileged showcase accounts');
+    $reject(fn()=>$confirm($beforeMixed), 'INVALID_LOGIN');
     try {
         $demo->auth->login(['login' => $owner['owner']['email'], 'password' => $owner['owner']['password']]);
         throw new RuntimeException('A previously offered owner account must be disabled on a mixed deployment');

@@ -54,6 +54,7 @@ final class Auth
         $u=$this->db->one("SELECT * FROM cp_users WHERE (email=? OR phone=?) AND status='ACTIVE' AND deleted_at IS NULL",[$login,Support::phone($login)]);
         if(!$u||!password_verify((string)($input['password']??''),$u['password_hash']??'') || !$this->demoLogin->allowsUser($u))throw new Problem(401,'INVALID_LOGIN','Неверный логин или пароль');
         if($u['tenant_id'] && $u['role'] !== 'guard' && !$this->db->one("SELECT id FROM cp_tenants WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL",[$u['tenant_id']]))throw new Problem(403,'TENANT_SUSPENDED','Доступ организации приостановлен');
+        if (self::usesShowcaseConfirmation($u['id'])) return $this->startShowcaseConfirmation($u);
         $access=new Access($this->db,$u);
         if($u['mfa_enabled'] || $access->allows('users.update') || $access->allows('roles.update') || in_array($u['role'],['tenant_admin','platform_admin'],true)) {
             $secret=$u['mfa_secret']?Support::decrypt($u['mfa_secret'],$this->config['key']):Totp::secret();
@@ -66,12 +67,67 @@ final class Auth
         }
         return $this->issue($u);
     }
+    private static function usesShowcaseConfirmation(string $userId): bool
+    {
+        return in_array(DemoLogin::roleOf($userId), ['owner', 'employer'], true);
+    }
+
+    private function showcaseCodeHash(string $challengeId, array $user, string $code): string
+    {
+        $bound = implode("\0", ['choppro:showcase-confirmation:v1', $challengeId, $user['id'], $user['password_hash'], $code]);
+        return hash_hmac('sha256', $bound, $this->config['key']);
+    }
+
+    private function startShowcaseConfirmation(array $verified): array
+    {
+        return $this->db->transaction(function () use ($verified) {
+            $user = $this->db->one('SELECT * FROM cp_users WHERE id=? FOR UPDATE', [$verified['id']]);
+            if (!$user || $user['password_hash'] !== $verified['password_hash'] || !$this->demoLogin->allowsUser($user)) {
+                throw new Problem(401, 'INVALID_LOGIN', 'Доступ отозван');
+            }
+            // Visitors share this demo identity. Give each open sign-in a different six-digit code.
+            $pending = $this->db->all("SELECT id, code_hash FROM cp_challenges WHERE user_id=? AND channel='SHOWCASE_LOGIN'
+                AND used_at IS NULL AND attempts<5 AND expires_at>UTC_TIMESTAMP()", [$user['id']]);
+            for ($attempt=0; $attempt<12; $attempt++) {
+                $code = (string)random_int(100000, 999999);
+                $duplicate = false;
+                foreach ($pending as $other) {
+                    if (hash_equals($other['code_hash'], $this->showcaseCodeHash($other['id'], $user, $code))) {
+                        $duplicate = true;
+                        break;
+                    }
+                }
+                if (!$duplicate) break;
+            }
+            if ($duplicate) throw new Problem(429, 'RATE_LIMIT', 'Повторите вход через минуту.');
+            $id = Support::uuid();
+            $this->db->run("INSERT INTO cp_challenges (id, user_id, channel, code_hash, expires_at)
+                VALUES (?, ?, 'SHOWCASE_LOGIN', ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE))",
+                [$id, $user['id'], $this->showcaseCodeHash($id, $user, $code)]);
+            return ['mfa_required'=>true, 'challenge_id'=>$id, 'setup_required'=>false, 'demo_code'=>$code];
+        });
+    }
+
+    private function verifyShowcaseConfirmation(array $challenge, string $code): array
+    {
+        $userId = (string)$challenge['user_id'];
+        if (!self::usesShowcaseConfirmation($userId)) throw new Problem(401, 'INVALID_LOGIN', 'Доступ отозван');
+        $user = $this->db->one('SELECT * FROM cp_users WHERE id=? FOR UPDATE', [$userId]);
+        if (!$user || !$this->demoLogin->allowsUser($user)) throw new Problem(401, 'INVALID_LOGIN', 'Доступ отозван');
+        if (!preg_match('/^[0-9]{6}$/D', $code) || !hash_equals($challenge['code_hash'], $this->showcaseCodeHash($challenge['id'], $user, $code))) {
+            return ['_error'=>new Problem(401, 'INVALID_MFA', 'Неверный код подтверждения')];
+        }
+        $this->db->run('UPDATE cp_challenges SET used_at=UTC_TIMESTAMP() WHERE id=?', [$challenge['id']]);
+        return $this->issue($user);
+    }
+
     public function verifyMfa(array $input): array
     {
         return $this->db->transaction(function()use($input){
-            $c=$this->db->one("SELECT * FROM cp_challenges WHERE id=? AND channel='MFA' AND used_at IS NULL AND expires_at>UTC_TIMESTAMP() FOR UPDATE",[$input['challenge_id']??'']);
+            $c=$this->db->one("SELECT * FROM cp_challenges WHERE id=? AND channel IN ('MFA','SHOWCASE_LOGIN') AND used_at IS NULL AND expires_at>UTC_TIMESTAMP() FOR UPDATE",[$input['challenge_id']??'']);
             if(!$c||(int)$c['attempts']>=5)throw new Problem(401,'CHALLENGE_EXPIRED','Код недоступен. Войдите заново.');
             $this->db->run('UPDATE cp_challenges SET attempts=attempts+1 WHERE id=?',[$c['id']]);
+            if ($c['channel'] === 'SHOWCASE_LOGIN') return $this->verifyShowcaseConfirmation($c, (string)($input['code'] ?? ''));
             $p=Support::decode($c['payload']);$secret=Support::decrypt($p['secret'],$this->config['key']);
             $step=Totp::matchedStep($secret,(string)($input['code']??''));if($step===null)return ['_error'=>new Problem(401,'INVALID_MFA','Неверный код подтверждения')];
             $u=$this->db->one("SELECT * FROM cp_users WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL FOR UPDATE",[$c['user_id']]);

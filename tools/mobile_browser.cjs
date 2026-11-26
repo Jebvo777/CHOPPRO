@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const {setTimeout:delay}=require('node:timers/promises');
 const {chromium}=require(process.env.PORTAL_PLAYWRIGHT_PATH||'playwright');
 const origin='http://127.0.0.1:8092',shots=process.env.PORTAL_SCREENSHOTS||'dist/stage2-screenshots';
 const assert=(value,message)=>{if(!value)throw new Error(message);};
@@ -12,8 +13,33 @@ if(!password)throw new Error('Set CHOPPRO_UI_TEST_PASSWORD for the disposable te
  page.on('response',async response=>{if(new URL(response.url()).searchParams.get('path')==='/v1/mobile/events'){try{const event=response.request().postDataJSON();mobileResponses.push({type:event.type,point:event.payload?.point_id,patrol:event.payload?.patrol_key,status:response.status(),result:await response.json()});}catch{}}});
  page.on('pageerror',error=>errors.push(error.message));control.on('pageerror',error=>errors.push(error.message));page.on('dialog',dialog=>dialog.accept());
  const csrf=async(context,space)=>(await(await context.request.get(origin+'/demo-api.php?space='+space+'&path=/v1/csrf')).json()).csrf;
- const request=async(context,space,p,method='GET',data=null,token=null)=>{const params=new URLSearchParams({space,path:'/v1/'+p});const headers={...(token?{Authorization:'Bearer '+token}:{}),...(method==='GET'?{}:{'X-CSRF-Token':await csrf(context,space)})};const response=await context.request.fetch(origin+'/demo-api.php?'+params,{method,headers,...(data===null?{}:{data})});const body=await response.json();assert(response.ok(),p+': '+response.status()+' '+JSON.stringify(body));return body;};
- const login=async(context,space,email)=>{const first=await request(context,space,'auth/login','POST',{login:email,password});if(first.challenge_id)return request(context,space,'auth/mfa/verify','POST',{challenge_id:first.challenge_id,code:first.demo_code});return first;};
+ async function request(context,space,p,method='GET',data=null,token=null) {
+  const params=new URLSearchParams({space,path:'/v1/'+p});
+  const headers={...(token?{Authorization:'Bearer '+token}:{}),...(method==='GET'?{}:{'X-CSRF-Token':await csrf(context,space)})};
+  const response=await context.request.fetch(origin+'/demo-api.php?'+params,{method,headers,...(data===null?{}:{data})});
+  const body=await response.json();
+  if(!response.ok()) {
+   const error=new Error(p+' HTTP '+response.status()+' '+(body.code||''));
+   error.code=body.code;
+   throw error;
+  }
+  return body;
+ }
+ async function login(context,space,email) {
+  async function signIn() {
+   const first=await request(context,space,'auth/login','POST',{login:email,password});
+   if(!first.challenge_id)return first;
+   return request(context,space,'auth/mfa/verify','POST',{challenge_id:first.challenge_id,code:first.demo_code});
+  }
+  try{return await signIn();}
+  catch(error) {
+   if(error.code!=='MFA_REPLAY')throw error;
+   // PHP and this browser check run on the same host. Request a fresh challenge in the next TOTP period.
+   const periodMs=30_000;
+   await delay(periodMs-Date.now()%periodMs+200);
+   return signIn();
+  }
+ }
  const picture=fs.readFileSync(path.resolve('mobile/assets/icon.png'));const voice=Buffer.alloc(16044);voice.write('RIFF',0);voice.writeUInt32LE(voice.length-8,4);voice.write('WAVEfmt ',8);voice.writeUInt32LE(16,16);voice.writeUInt16LE(1,20);voice.writeUInt16LE(1,22);voice.writeUInt32LE(8000,24);voice.writeUInt32LE(16000,28);voice.writeUInt16LE(2,32);voice.writeUInt16LE(16,34);voice.write('data',36);voice.writeUInt32LE(voice.length-44,40);
  let offline=null;
  try{
