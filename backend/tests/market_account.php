@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 require dirname(__DIR__).'/src/Core/Autoloader.php';
-use Choppro\Stage2\{Auth, Config, Db, Kernel, Problem, Support};
+use Choppro\Stage2\{Auth, Config, Db, Kernel, Problem, Seeder, Support};
 
 $config = Config::load();
 $db = new Db($config);
@@ -13,6 +13,59 @@ $phone = '+7999'.random_int(1000000, 9999999);
 $assert = static function (bool $ok, string $message): void {
     if (!$ok) throw new RuntimeException($message);
 };
+$demoConfig = array_replace($config, ['demo' => true, 'demo_login_prefill' => true]);
+$demo = new Kernel($db, $demoConfig);
+$defaults = static fn(Kernel $api, string $space): array => (array)$api->dispatch('GET', '/v1/auth/demo-accounts', [], ['space' => $space])['accounts'];
+$db->pdo->beginTransaction();
+try {
+    $owner = $defaults($demo, 'platform');
+    $assert(array_keys($owner) === ['owner'] && $owner['owner']['email'] === 'owner@showcase.choppro.example', 'Only the dedicated demo owner is offered');
+    $mobile = $defaults($demo, 'mobile');
+    $employer = $defaults($demo, 'client')['employer'];
+    $assert($mobile['employer'] === $employer && $employer['password'] !== $owner['owner']['password'], 'Web and mobile share the employer account, with a distinct owner password');
+    $ordinary = $db->scalar('SELECT password_hash FROM cp_users WHERE id=?', [Seeder::id('user-0-tenant_admin')]);
+    $assert(!password_verify($employer['password'], $ordinary), 'The demo form cannot sign in as the existing employer');
+    $demoId = Seeder::id('showcase-login-employer');
+    $record = $db->one('SELECT * FROM cp_users WHERE id=?', [$demoId]);
+    $assert($record && (int)$record['is_demo'] === 1 && password_verify($employer['password'], $record['password_hash']), 'The showcase account uses ordinary password verification');
+    $session = $demo->auth->issue($record);
+    $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer '.$session['access_token'];
+    foreach ([['GET', '/v1/backups'], ['POST', '/v1/users']] as [$method, $path]) {
+        try {
+            $demo->dispatch($method, $path);
+            throw new RuntimeException('Infrastructure and credentials require a personal account');
+        } catch (Problem $e) {
+            $assert($e->codeName === 'SHOWCASE_RESTRICTED', 'The public demo cannot manage infrastructure or credentials');
+        }
+    }
+    $assert($mobile['guard'] === ['phone' => '+79000000007'], 'The guard signs in by demo phone');
+    $assert($defaults($demo, 'jobs') === [], 'Public vacancies do not receive login suggestions');
+    foreach (['demo', 'demo_login_prefill'] as $flag) {
+        $disabled = new Kernel($db, array_replace($demoConfig, [$flag => false]));
+        $assert($defaults($disabled, 'platform') === [] && $defaults($disabled, 'mobile') === [], 'Autofill requires an explicitly enabled demo');
+    }
+    $db->run('UPDATE cp_users SET password_hash=? WHERE id=?', [password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT), $demoId]);
+    $assert($defaults($demo, 'client') === [] && array_keys($defaults($demo, 'mobile')) === ['guard'], 'A manually changed showcase password is never replaced or suggested');
+    $db->run('UPDATE cp_users SET is_demo=0 WHERE id=?', [Seeder::id('user-1-hr')]);
+    $assert($defaults($demo, 'platform') === [] && $defaults($demo, 'client') === [], 'A mixed database cannot offer privileged showcase accounts');
+    try {
+        $demo->auth->login(['login' => $owner['owner']['email'], 'password' => $owner['owner']['password']]);
+        throw new RuntimeException('A previously offered owner account must be disabled on a mixed deployment');
+    } catch (Problem $e) {
+        $assert(in_array($e->status, [401,403], true), 'The mixed deployment rejects the old showcase login');
+    }
+    try {
+        $demo->auth->user();
+        throw new RuntimeException('A previously issued session should be invalid on a mixed deployment');
+    } catch (Problem $e) {
+        $assert(in_array($e->status, [401,403], true), 'Showcase sessions honor a later change of deployment status');
+    }
+    $db->run("UPDATE cp_users SET phone='+79990000000' WHERE id=?", [Seeder::id('user-0-guard')]);
+    $assert($defaults($demo, 'mobile') === [], 'Replacing the fixture phone does not publish a personal number');
+} finally {
+    unset($_SERVER['HTTP_AUTHORIZATION']);
+    $db->pdo->rollBack();
+}
 $db->pdo->beginTransaction();
 try {
     try {

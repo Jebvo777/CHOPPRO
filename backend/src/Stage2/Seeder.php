@@ -12,10 +12,41 @@ final class Seeder
         foreach($data as$k=>$v)if(is_array($v))$data[$k]=Support::json($v);
         $this->db->run('INSERT INTO cp_'.$table.' (`'.implode('`,`',array_keys($data)).'`) VALUES ('.implode(',',array_fill(0,count($data),'?')).')',array_values($data));return $id;
     }
+    private function initialAdminPassword(): string
+    {
+        $configured = getenv('CHOPPRO_BOOTSTRAP_PASSWORD');
+        if ($configured !== false && $configured !== '') {
+            if (strlen($configured) < 10) throw new Problem(503, 'PASSWORD_WEAK', 'Начальный пароль должен содержать не менее 10 символов.');
+            return $configured;
+        }
+        $directory = $this->config['storage'];
+        $path = $directory.'/initial-login-password';
+        $error = new Problem(503, 'STORAGE_UNAVAILABLE', 'Не удалось получить начальный пароль из закрытого хранилища.');
+        if (!is_file($path)) {
+            $temporary = tempnam($directory, '.initial-login-');
+            if ($temporary === false) throw $error;
+            try {
+                $value = bin2hex(random_bytes(32))."\n";
+                if (dirname($temporary) !== realpath($directory) || !chmod($temporary, 0600)
+                    || file_put_contents($temporary, $value) !== strlen($value)) throw $error;
+                // Publish only a complete file. A concurrent installer may already have published its own.
+                if (!@link($temporary, $path) && !is_file($path)) throw $error;
+            } finally { @unlink($temporary); }
+        }
+        clearstatcache(true, $path);
+        $mode = fileperms($path);
+        if ($mode === false || is_link($path) || ($mode & 0777) !== 0600) throw $error;
+        $value = file_get_contents($path);
+        if (!is_string($value) || !preg_match('/\A[a-f0-9]{64}\n?\z/', $value)) throw $error;
+        return rtrim($value, "\n");
+    }
+
     public function fill(): void
     {
-        $hash=password_hash('Demo2026!',PASSWORD_ARGON2ID);$secret='JBSWY3DPEHPK3PXP';$mfa=Support::encrypt($secret,$this->config['key']);$date=new \DateTimeImmutable('today',new \DateTimeZone('Europe/Moscow'));
-        $platform=$this->add('users','platform',['tenant_id'=>null,'name'=>'Алексей Волков','email'=>'platform@choppro.example','phone'=>'+79000000000','password_hash'=>$hash,'role'=>'platform_admin','scopes'=>[],'status'=>'ACTIVE','mfa_secret'=>$mfa,'mfa_enabled'=>1,'is_demo'=>1]);
+        $adminHash = password_hash($this->initialAdminPassword(), PASSWORD_ARGON2ID);
+        $hash = password_hash(bin2hex(random_bytes(32)), PASSWORD_ARGON2ID);
+        $date = new \DateTimeImmutable('today', new \DateTimeZone('Europe/Moscow'));
+        $platform=$this->add('users','platform',['tenant_id'=>null,'name'=>'Алексей Волков','email'=>'platform@choppro.example','phone'=>'+79000000000','password_hash'=>$adminHash,'role'=>'platform_admin','scopes'=>[],'status'=>'ACTIVE','is_demo'=>1]);
         $companies=[['ОБЕРЕГ','obereg','Пенза',53.1959,45.0183],['ГАРАНТ','garant','Москва',55.7558,37.6173],['РУБЕЖ','rubezh','Самара',53.1955,50.1018],['ФОРПОСТ','forpost','Санкт-Петербург',59.9343,30.3351],['ВЕКТОР','vector','Нижний Новгород',56.2965,43.9361]];
         $first=['Александр','Дмитрий','Сергей','Андрей','Максим','Иван','Николай','Михаил','Артём','Владимир','Павел','Евгений','Алексей','Денис','Роман','Олег'];$last=['Иванов','Петров','Смирнов','Соколов','Кузнецов','Волков','Морозов','Фёдоров','Орлов','Новиков','Попов','Лебедев','Егоров','Козлов','Зайцев','Белов'];
         $objectNames=['Бизнес-центр «Панорама»','Логистический парк «Восток»','ТРЦ «Горизонт»','ЖК «Солнечный»','Завод «Импульс»','Склад «Север»','Школа № 28','Медицинский центр «Линия»','Гостиница «Сфера»','Автосалон «Мотор»','Офисный квартал «Деловой»','Производство «Технопарк»'];
@@ -23,7 +54,7 @@ final class Seeder
             $settings=['timezone'=>'Europe/Moscow','language'=>'ru','reminder_days'=>[30,14,7,1],'default_radius'=>150,'late_minutes'=>15,'checkin_early_minutes'=>60,'checkin_late_minutes'=>120,'gps_max_accuracy'=>100,'weekly_hours_warning'=>48,'expiring_days'=>30];
             $tenant=$this->add('tenants','tenant-'.$ti,['name'=>'ЧОП «'.$name.'»','slug'=>$slug,'inn'=>'58000000'.str_pad((string)($ti+1),2,'0',STR_PAD_LEFT),'domain'=>$slug.'.choppro.example','status'=>'ACTIVE','settings'=>$settings,'features'=>['core'=>true,'compliance'=>true,'jobs'=>true]]);
             $dir=$this->config['storage'].'/uploads/'.$tenant;if(!is_dir($dir))mkdir($dir,0700,true);$fixture=$dir.'/demo-document.pdf';Support::atomic($fixture,DemoData::template('ЧОП «'.$name.'»'));
-            $users=[];foreach(['tenant_admin'=>'Елена Серова','hr'=>'Анна Миронова','operations'=>'Дмитрий Орлов','object_manager'=>'Сергей Макаров','customer'=>'Мария Крылова','guard'=>'Иван Петров']as$role=>$person){$email=match($role){'tenant_admin'=>'admin','object_manager'=>'manager',default=>$role}.'@'.$slug.'.example';$user=$this->add('users','user-'.$ti.'-'.$role,['tenant_id'=>$tenant,'name'=>$person,'email'=>$email,'phone'=>'+7900'.str_pad((string)($ti*100+array_search($role,array_keys(Access::ROLES))+1),7,'0',STR_PAD_LEFT),'password_hash'=>$hash,'role'=>$role,'scopes'=>[],'status'=>'ACTIVE','mfa_secret'=>$role==='tenant_admin'?$mfa:null,'mfa_enabled'=>$role==='tenant_admin'?1:0,'is_demo'=>1]);$users[$role]=$user;}
+            $users=[];foreach(['tenant_admin'=>'Елена Серова','hr'=>'Анна Миронова','operations'=>'Дмитрий Орлов','object_manager'=>'Сергей Макаров','customer'=>'Мария Крылова','guard'=>'Иван Петров']as$role=>$person){$email=match($role){'tenant_admin'=>'admin','object_manager'=>'manager',default=>$role}.'@'.$slug.'.example';$user=$this->add('users','user-'.$ti.'-'.$role,['tenant_id'=>$tenant,'name'=>$person,'email'=>$email,'phone'=>'+7900'.str_pad((string)($ti*100+array_search($role,array_keys(Access::ROLES))+1),7,'0',STR_PAD_LEFT),'password_hash'=>$role==='tenant_admin'?$adminHash:$hash,'role'=>$role,'scopes'=>[],'status'=>'ACTIVE','is_demo'=>1]);$users[$role]=$user;}
             foreach(Access::ROLES as$code=>$permissions)if($code!=='platform_admin')$this->add('roles','role-'.$ti.'-'.$code,['tenant_id'=>$tenant,'name'=>match($code){'tenant_admin'=>'Администратор ЧОП','hr'=>'Кадровик','operations'=>'Операционный руководитель','object_manager'=>'Начальник объекта','customer'=>'Представитель заказчика','guard'=>'Охранник'},'code'=>$code,'permissions'=>$permissions]);
             $types=[];foreach(['Удостоверение охранника','Медицинское заключение','Обучение и квалификация']as$di=>$type)$types[]=$this->add('document_types','type-'.$ti.'-'.$di,['tenant_id'=>$tenant,'name'=>$type,'required_fields'=>['number','issued_at','expires_at'],'duration_days'=>365,'expiring_days'=>30]);
             $license=$this->add('licenses','license-'.$ti,['tenant_id'=>$tenant,'name'=>'Лицензия ЧОП «'.$name.'»','number'=>'ЛЧО-'.$ti.'-2026-001','issued_at'=>'2024-01-15','expires_at'=>'2029-01-15','status'=>'ACTIVE','services'=>['physical','access','video','cargo','armed']]);

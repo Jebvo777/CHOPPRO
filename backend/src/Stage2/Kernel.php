@@ -10,6 +10,11 @@ final class Kernel
         $path='/'.trim($path,'/');
         if($method!=='GET')$this->auth->csrf();
         if($path==='/v1/health'||$path==='/v1/ready')return ['status'=>'ready','version'=>'4.0.0','database'=>$this->db->scalar('SELECT 1')==1?'ok':'error'];
+        if ($path === '/v1/auth/demo-accounts' && $method === 'GET') {
+            $space = $query['space'] ?? null;
+            $accounts = is_string($space) ? (new DemoLogin($this->db, $this->config))->accounts($space) : [];
+            return ['accounts' => (object)$accounts];
+        }
         if($path==='/v1/auth/login'&&$method==='POST')return $this->auth->login($input);
         if($path==='/v1/auth/mfa/verify'&&$method==='POST'){ $out=$this->auth->verifyMfa($input);if(isset($out['_error']))throw$out['_error'];return$out; }
         if($path==='/v1/auth/otp/request'&&$method==='POST')return $this->auth->requestOtp($input);
@@ -21,7 +26,16 @@ final class Kernel
             return (new MarketTrust($this->db))->readPublic($path, $query);
         }
         if(preg_match('~^/v1/public/jobs/([a-f0-9-]+)/apply$~',$path,$m)&&$method==='POST')return $this->applyJob($m[1],$input);
-        $u=$this->auth->user();$a=new Access($this->db,$u,$u['role']==='platform_admin'?($query['tenant']??null):null);$r=new Resources($a,$this->config);$admin=new Administration($r);$ops=new Operations($r);
+        $u=$this->auth->user();
+        if (DemoLogin::roleOf($u['id']) !== null) {
+            $section = explode('/', $path)[2] ?? '';
+            if ($section === 'backups' || ($method !== 'GET' && in_array($section, [
+                'users', 'roles', 'tenants', 'settings', 'operational-settings', 'retention', 'worker',
+            ], true))) {
+                throw new Problem(403, 'SHOWCASE_RESTRICTED', 'Это действие доступно администратору с личной учётной записью.');
+            }
+        }
+        $a=new Access($this->db,$u,$u['role']==='platform_admin'?($query['tenant']??null):null);$r=new Resources($a,$this->config);$admin=new Administration($r);$ops=new Operations($r);
         if ($path === '/v1/market/reviews' || str_starts_with($path, '/v1/market/reviews/')) {
             return (new MarketTrust($this->db))->dispatch($a, $method, $path, $input, $query);
         }

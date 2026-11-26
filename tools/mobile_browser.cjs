@@ -28,7 +28,12 @@ if(!password)throw new Error('Set CHOPPRO_UI_TEST_PASSWORD for the disposable te
   const qr2=item(await request(admin,'admin','qr_points','POST',{name:'Вторая контрольная точка',facility_id:selected.id,post_id:post.id,status:'ACTIVE'}));
   const route=item(await request(admin,'admin','patrol_routes/save','POST',{name:'Приёмка мобильного маршрута',facility_id:selected.id,ordered:1,status:'ACTIVE',window_minutes:120,tolerance_minutes:15,points:[qr,qr2].map(q=>({name:q.name,qr_point_id:q.id,lat:selected.lat,lng:selected.lng,radius:selected.radius,offset_minutes:0}))}));
   const assignment=item(await request(admin,'admin','assignments','POST',{name:'Мобильная проверка',shift_id:shift.id,employee_id:employee.id}));await request(admin,'admin','shifts/'+shift.id+'/publish','POST',{});
-  await page.goto(origin+'/demo.php?app=mobile');await page.getByTestId('server-url').waitFor();await page.getByRole('button',{name:'Демонстрационный сотрудник',exact:true}).click();await page.getByTestId('login-submit').click();await page.getByRole('button',{name:'Подставить код',exact:true}).click();await page.getByTestId('login-submit').click();await page.getByText('Ваш рабочий день',{exact:true}).waitFor();
+  await page.goto(origin+'/demo.php?app=mobile');await page.getByTestId('server-url').waitFor();
+  await page.getByText('Номер демо-охранника уже заполнен.',{exact:true}).waitFor();
+  assert(/^\+7\d{10}$/.test(await page.getByTestId('phone').inputValue()),'Demo guard phone is prefilled');
+  await page.getByTestId('login-submit').click();
+  assert(/^\d{6}$/.test(await page.getByTestId('otp').inputValue()),'Demo guard code is prefilled');
+  await page.getByTestId('login-submit').click();await page.getByText('Ваш рабочий день',{exact:true}).waitFor();
   assert(await page.locator('.sidebar,.topbar').count()===0,'Mobile demo is an independent workspace');assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),'Mobile viewport aligned');await page.waitForTimeout(300);await page.screenshot({path:path.join(shots,'guard-home.png'),animations:'disabled'});
   const token=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('choppro.session')).access_token);let guardToken=await token();
   let snapshot=await request(mobile,'mobile','mobile/snapshot','GET',null,guardToken);assert(snapshot.assignments.some(a=>a.id===assignment.id),'Own current assignment delivered');

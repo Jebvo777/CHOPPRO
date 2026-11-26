@@ -62,13 +62,14 @@ async function guardApply(page) {
   const editable = await portal.evaluate(element => element.isContentEditable
     || element.matches('input:not([readonly]):not(:disabled), textarea:not([readonly]):not(:disabled)'));
   assert.equal(editable, false, 'The web login uses the current portal');
-  await page.getByRole('button', {name:'Демонстрационный сотрудник',exact:true}).click();
+  await page.getByText('Номер демо-охранника уже заполнен.', {exact:true}).waitFor();
+  assert.match(await page.getByTestId('phone').inputValue(), /^\+7\d{10}$/);
   const challenge = page.waitForRequest(request => request.method() === 'POST'
     && new URL(request.url()).searchParams.get('path') === '/v1/auth/otp/request');
   await page.getByTestId('login-submit').click();
   const destination = new URL((await challenge).url());
   assert.equal(destination.origin + destination.pathname, endpoint.href, 'OTP is sent to this deployment');
-  await page.getByRole('button', {name:'Подставить код',exact:true}).click();
+  assert.match(await page.getByTestId('otp').inputValue(), /^\d{6}$/);
   await page.getByTestId('login-submit').click();
   await page.getByRole('tab', {name:'Вакансии',exact:true}).click();
   await page.getByTestId('vacancy-search').fill(vacancyName);

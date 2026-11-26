@@ -3,7 +3,8 @@ declare(strict_types=1);
 namespace Choppro\Stage2;
 final class Auth
 {
-    public function __construct(public Db $db,public array $config) {}
+    private DemoLogin $demoLogin;
+    public function __construct(public Db $db,public array $config) { $this->demoLogin = new DemoLogin($db, $config); }
     public static function start(array $config): void
     {
         if(session_status()===PHP_SESSION_ACTIVE)return;
@@ -32,7 +33,7 @@ final class Auth
         $token=self::bearerToken()??($_SESSION['access_token']??'');
         if(!$token)throw new Problem(401,'AUTH_REQUIRED','Войдите в систему');
         $row=$this->db->one("SELECT u.*,s.id session_id,t.id active_home FROM cp_sessions s JOIN cp_users u ON u.id=s.user_id LEFT JOIN cp_tenants t ON t.id=u.tenant_id AND t.status='ACTIVE' AND t.deleted_at IS NULL WHERE s.access_hash=? AND s.revoked_at IS NULL AND s.expires_at>UTC_TIMESTAMP() AND u.status='ACTIVE' AND u.deleted_at IS NULL AND (u.role='guard' OR u.tenant_id IS NULL OR t.id IS NOT NULL)",[hash('sha256',$token)]);
-        if(!$row)throw new Problem(401,'SESSION_EXPIRED','Сессия истекла или доступ отозван');
+        if(!$row || !$this->demoLogin->allowsUser($row))throw new Problem(401,'SESSION_EXPIRED','Сессия истекла или доступ отозван');
         if ($row['role'] === 'guard' && !$row['active_home']) {
             $row['tenant_id'] = $row['employee_id'] = null;
             $row['scopes'] = '[]';
@@ -51,7 +52,7 @@ final class Auth
     {
         $login=trim((string)($input['login']??''));$this->limit('login:'.mb_strtolower($login),12);
         $u=$this->db->one("SELECT * FROM cp_users WHERE (email=? OR phone=?) AND status='ACTIVE' AND deleted_at IS NULL",[$login,Support::phone($login)]);
-        if(!$u||!password_verify((string)($input['password']??''),$u['password_hash']??''))throw new Problem(401,'INVALID_LOGIN','Неверный логин или пароль');
+        if(!$u||!password_verify((string)($input['password']??''),$u['password_hash']??'') || !$this->demoLogin->allowsUser($u))throw new Problem(401,'INVALID_LOGIN','Неверный логин или пароль');
         if($u['tenant_id'] && $u['role'] !== 'guard' && !$this->db->one("SELECT id FROM cp_tenants WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL",[$u['tenant_id']]))throw new Problem(403,'TENANT_SUSPENDED','Доступ организации приостановлен');
         $access=new Access($this->db,$u);
         if($u['mfa_enabled'] || $access->allows('users.update') || $access->allows('roles.update') || in_array($u['role'],['tenant_admin','platform_admin'],true)) {
@@ -75,6 +76,7 @@ final class Auth
             $step=Totp::matchedStep($secret,(string)($input['code']??''));if($step===null)return ['_error'=>new Problem(401,'INVALID_MFA','Неверный код подтверждения')];
             $u=$this->db->one("SELECT * FROM cp_users WHERE id=? AND status='ACTIVE' AND deleted_at IS NULL FOR UPDATE",[$c['user_id']]);
             if(!$u)throw new Problem(401,'INVALID_LOGIN','Доступ отозван');
+            if ($p['setup'] && (int)$u['mfa_enabled']) throw new Problem(401, 'MFA_REPLAY', 'Настройка уже завершена. Войдите ещё раз.');
             if(!$p['setup'] && (int)($u['mfa_last_step']??0)>=$step)throw new Problem(401,'MFA_REPLAY','Этот код уже использован');
             $this->db->run('UPDATE cp_users SET mfa_secret=?,mfa_enabled=1,mfa_last_step=? WHERE id=?',[$p['secret'],$step,$u['id']]);
             $this->db->run('UPDATE cp_challenges SET used_at=UTC_TIMESTAMP() WHERE id=?',[$c['id']]);return $this->issue($u);
@@ -164,6 +166,7 @@ final class Auth
     }
     public function issue(array $u): array
     {
+        if (!$this->demoLogin->allowsUser($u)) throw new Problem(401, 'INVALID_LOGIN', 'Доступ отозван');
         $access=bin2hex(random_bytes(32));$refresh=bin2hex(random_bytes(40));$id=Support::uuid();
         $this->db->run('INSERT INTO cp_sessions(id,user_id,access_hash,refresh_hash,expires_at,refresh_expires_at,created_at,ip) VALUES(?,?,?,?,?,?,?,?)',[$id,$u['id'],hash('sha256',$access),hash('sha256',$refresh),gmdate('Y-m-d H:i:s',time()+900),gmdate('Y-m-d H:i:s',time()+2592000),Support::now(),$_SERVER['REMOTE_ADDR']??'cli']);
         if(session_status()===PHP_SESSION_ACTIVE&&($_SERVER['HTTP_X_CHOPPRO_CLIENT']??'')!=='native'){session_regenerate_id(true);$_SESSION['access_token']=$access;$_SESSION['refresh_token']=$refresh;}

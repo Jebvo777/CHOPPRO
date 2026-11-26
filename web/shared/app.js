@@ -15,10 +15,119 @@ async function api(path,method='GET',data=null,query={},refresh=true){const opts
 function showDialog(title,html){dialog.innerHTML=`<div class="dialog-head"><h2>${esc(title)}</h2><button aria-label="Закрыть" data-close>×</button></div>${html}`;dialog.querySelector('[data-close]').onclick=()=>dialog.close();if(!dialog.open)dialog.showModal();}
 const apps=[['platform','Владелец платформы'],['client','Работодатель'],['mobile','Исполнитель']];
 function customerView(){return APP==='client'&&S.me?.user?.role==='customer';}
-function loginView(challenge=null,invite=false){S.login=challenge;const account=APP==='platform'?'platform@choppro.example':'admin@obereg.example';const titles={admin:['Вся охрана.<br>В одном пространстве.','Объекты, сотрудники, документы и смены — управляемая работа вашей организации.'],client:['Найдите охранника<br>на свой объект.','Публикуйте вакансии, общайтесь с кандидатами и планируйте смены.'],platform:['Кабинет владельца','Управляйте организациями, рассматривайте обращения и проверяйте отзывы.']};const [title,subtitle]=titles[APP]||titles.admin;
-root.innerHTML=`<div class="login-layout"><section class="login-story"><div class="brand"><span class="brand-mark"><img src="${esc(document.body.dataset.brand)}" alt=""></span>ЧОППРО</div><div><div class="eyebrow">Система управления охраной</div><h1>${title}</h1><p>${subtitle}</p></div><div class="small muted">Демонстрационный кабинет</div></section><section class="login-form-wrap"><div class="login-form"><div class="eyebrow">${esc(apps.find(x=>x[0]===APP)?.[1]||'Управление охраной')}</div><h2>${invite?'Принять приглашение':challenge?'Подтверждение входа':'Добро пожаловать'}</h2><p>${challenge?'Введите код из приложения аутентификации.':invite?'Укажите токен приглашения и новый пароль.':'Войдите, чтобы продолжить работу.'}</p><div id="login-error"></div><form id="login-form">${challenge?`<label>Код подтверждения<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required placeholder="000000" value="${esc(challenge.demo_code||'')}"></label>${challenge.secret?`<div class="alert">Добавьте ключ в приложение аутентификации: <strong>${esc(challenge.secret)}</strong></div>`:''}${challenge.demo_code?'<div class="alert success">Для тестового аккаунта код уже подставлен. Для рабочих аккаунтов используется приложение аутентификации.</div>':''}`:invite?'<label>Токен приглашения<input name="token" required></label><label>Новый пароль<input name="password" type="password" minlength="10" autocomplete="new-password" placeholder="От 10 символов" required></label>':`<label>Электронная почта<input name="email" type="email" autocomplete="username" required value="${account}"></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required placeholder="Введите ваш пароль"></label>`}<button class="btn primary">${challenge?'Подтвердить вход':invite?'Активировать аккаунт':'Войти в систему'} ${icon('arrow')}</button></form>${!challenge&&!invite?`<div class="demo-access"><strong>Доступ к наполненному демо</strong>${esc(account)}<br>Введите пароль своей учётной записи.${APP==='admin'?'<br><button data-account="hr">Кадровик</button> · <button data-account="operations">Операционный менеджер</button> · <button data-account="manager">Начальник объекта</button>':''}<br><button id="invite-link">Принять приглашение</button></div>`:'<button class="link" id="login-back">← Назад ко входу</button>'}<div class="switch-links">${apps.filter(x=>x[0]!==APP).map(([key,label])=>`<a href="${BASE}/demo.php?app=${key}" target="_blank" rel="noopener">${label} ↗</a>`).join('')}</div></div></section></div>`;
-root.querySelectorAll('[data-account]').forEach(el=>el.onclick=()=>root.querySelector('[name=email]').value=el.dataset.account+'@obereg.example');root.querySelector('#invite-link')?.addEventListener('click',()=>loginView(null,true));root.querySelector('#login-back')?.addEventListener('click',()=>loginView());
-root.querySelector('form').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{const data=Object.fromEntries(new FormData(e.target));if(invite){await api('auth/invite','POST',data);toast('Аккаунт активирован');loginView();return;}const out=await api(challenge?'auth/mfa/verify':'auth/login','POST',challenge?{...data,challenge_id:challenge.challenge_id}:{login:data.email,password:data.password});if(out.challenge_id){loginView(out);return;}await boot();}catch(err){root.querySelector('#login-error').innerHTML=`<div class="alert error">${esc(err.message)}</div>`;}finally{b.disabled=false;}};
+let demoAccountsRequest;
+
+async function prepareDemoLogin(form) {
+  const {email,password} = form.elements;
+  const hint = root.querySelector('#login-hint');
+  const choices = root.querySelector('#demo-choices');
+  const defaultHint = hint.textContent;
+  let edited = false;
+  let selected = null;
+
+  function updateHint() {
+    hint.textContent = selected ? 'Данные демо-аккаунта заполнены. Нажмите «Войти в систему».' : defaultHint;
+    const buttons = choices.querySelectorAll('button');
+    for (const button of buttons) button.hidden = button.dataset.account === selected?.role;
+    choices.hidden = !Array.from(buttons).some(button => !button.hidden);
+  }
+  function clearMismatchedPassword() {
+    if (selected && email.value !== selected.email) {
+      if (password.value === selected.password) password.value = '';
+      selected = null;
+      updateHint();
+    }
+  }
+  email.addEventListener('input', () => { edited = true; clearMismatchedPassword(); });
+  password.addEventListener('input', () => { edited = true; selected = null; updateHint(); });
+  // Some browser password managers can change the email without an input event.
+  form.addEventListener('submit', event => {
+    clearMismatchedPassword();
+    if (!form.reportValidity()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+
+  if (!demoAccountsRequest) {
+    demoAccountsRequest = api('auth/demo-accounts').then(result => result.accounts || {}).catch(() => {
+      demoAccountsRequest = null;
+      return {};
+    });
+  }
+  const accounts = await demoAccountsRequest;
+  if (!form.isConnected) return;
+  const primary = APP === 'platform' ? 'owner' : 'employer';
+  const roleLabels = {owner:'Владелец платформы',employer:'Работодатель',hr:'Кадровик',operations:'Операционный менеджер',manager:'Начальник объекта'};
+  const roles = APP === 'admin' ? [primary,'hr','operations','manager'] : [primary];
+  const available = roles.filter(role => accounts[role]?.email && accounts[role]?.password);
+  if (available.length) root.querySelector('#login-context').textContent = 'Демонстрационный кабинет';
+  function choose(role) {
+    const account = accounts[role];
+    email.value = account.email;
+    password.value = account.password;
+    selected = {role,email:account.email,password:account.password};
+    updateHint();
+  }
+  for (const role of available) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.account = role;
+    button.textContent = roleLabels[role];
+    button.addEventListener('click', () => choose(role));
+    choices.append(button, ' ');
+  }
+  if (available.includes(primary) && !edited && !email.value && !password.value) choose(primary);
+  else updateHint();
+}
+
+function loginView(challenge=null, invite=false) {
+  S.login = challenge;
+  const titles = {
+    admin:['Вся охрана.<br>В одном пространстве.','Объекты, сотрудники, документы и смены — управляемая работа вашей организации.'],
+    client:['Найдите охранника<br>на свой объект.','Публикуйте вакансии, общайтесь с кандидатами и планируйте смены.'],
+    platform:['Кабинет владельца','Управляйте организациями, рассматривайте обращения и проверяйте отзывы.']
+  };
+  const [title,subtitle] = titles[APP] || titles.admin;
+  const heading = invite ? 'Принять приглашение' : challenge ? 'Подтверждение входа' : 'Добро пожаловать';
+  const hint = invite ? 'Укажите токен приглашения и новый пароль.' : challenge ? (challenge.demo_code ? 'Демо-код уже заполнен. Нажмите «Подтвердить вход».' : 'Введите код из приложения аутентификации.') : 'Введите почту и пароль.';
+  const label = invite ? 'Активировать аккаунт' : challenge ? 'Подтвердить вход' : 'Войти в систему';
+  const fields = invite
+    ? '<label>Токен приглашения<input name="token" required></label><label>Новый пароль<input name="password" type="password" minlength="10" autocomplete="new-password" placeholder="От 10 символов" required></label>'
+    : challenge
+      ? `<label>Код подтверждения<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required placeholder="000000" value="${esc(challenge.demo_code||'')}"></label>${challenge.secret ? `<div class="alert">Добавьте ключ в приложение аутентификации <strong>${esc(challenge.secret)}</strong></div>` : ''}`
+      : '<label>Электронная почта<input name="email" type="email" autocomplete="username" required></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required placeholder="Введите ваш пароль"></label>';
+  root.innerHTML = `<div class="login-layout"><section class="login-story"><div class="brand"><span class="brand-mark"><img src="${esc(document.body.dataset.brand)}" alt=""></span>ЧОППРО</div><div><div class="eyebrow">Система управления охраной</div><h1>${title}</h1><p>${subtitle}</p></div><div class="small muted" id="login-context">${challenge?.demo_code ? 'Демонстрационный кабинет' : ''}</div></section>
+    <section class="login-form-wrap"><div class="login-form"><div class="eyebrow">${esc(apps.find(x=>x[0]===APP)?.[1]||'Управление охраной')}</div><h2>${heading}</h2><p id="login-hint" aria-live="polite">${hint}</p><div id="login-error"></div>
+    <form id="login-form">${fields}<button class="btn primary" type="submit">${label} ${icon('arrow')}</button></form>
+    ${!challenge && !invite ? '<div class="demo-access" id="demo-choices" hidden><strong>Выбрать демо-аккаунт</strong></div><div class="switch-links"><button class="link" type="button" id="invite-link">Принять приглашение</button></div>' : '<button class="link" id="login-back">← Назад ко входу</button>'}
+    <div class="switch-links">${apps.filter(x=>x[0]!==APP).map(([key,name])=>`<a href="${esc(BASE)}/demo.php?app=${key}" target="_blank" rel="noopener">${name} ↗</a>`).join('')}</div></div></section></div>`;
+  const form = root.querySelector('#login-form');
+  if (!challenge && !invite) void prepareDemoLogin(form);
+  root.querySelector('#invite-link')?.addEventListener('click', () => loginView(null,true));
+  root.querySelector('#login-back')?.addEventListener('click', () => loginView());
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = form.querySelector('[type=submit]');
+    button.disabled = true;
+    try {
+      const data = Object.fromEntries(new FormData(form));
+      if (invite) {
+        await api('auth/invite','POST',data);
+        toast('Аккаунт активирован');
+        loginView();
+        return;
+      }
+      const out = challenge ? await api('auth/mfa/verify','POST',{...data,challenge_id:challenge.challenge_id}) : await api('auth/login','POST',{login:data.email,password:data.password});
+      if (out.challenge_id) loginView(out);
+      else {
+        demoAccountsRequest = null;
+        await boot();
+      }
+    } catch (err) {
+      if (form.isConnected) root.querySelector('#login-error').innerHTML = `<div class="alert error">${esc(err.message)}</div>`;
+    } finally { button.disabled = false; }
+  };
 }
 const groups=[['Обзор',['dashboard']],['Команда',['employees','documents','document_types','users','roles','personal_cards']],['Операции',['facilities','posts','instructions','qr_points','shifts','shift_templates','assignments','attendance','no_shows']],['Договоры и контроль',['customers','contracts','licenses','compliance_tasks','service_types','compliance_rules','holidays','contract_templates']],['Заказчики',['reports','incidents','patrols']],['Биржа труда',['vacancies','applications']],['Система',['notifications','audit','settings']]];
 const pageNames={dashboard:'Рабочий обзор',tenants:'Организации',health:'Состояние платформы',settings:'Настройки организации',personal_cards:'Личные карточки',no_shows:'Неявки',...Object.fromEntries(groups.flatMap(x=>x[1].map(k=>[k,k])))};

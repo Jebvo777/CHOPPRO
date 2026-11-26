@@ -33,7 +33,7 @@ export default function App() {
 function Workspace() {
   const app=useApp();
   if (!app.ready) return <SafeAreaView style={styles.loading}><BrandMark size={64}/><ActivityIndicator color={colors.accent}/></SafeAreaView>;
-  if (!app.api?.session) return <Login/>;
+  if (!app.api?.session) return <Login key={app.endpoint}/>;
   return <Desk key={app.api.session.user.id} employer={app.api.session.user.role !== 'guard'}/>;
 }
 type Destination={page:Page;row:Row};

@@ -22,6 +22,7 @@ jobs:
       DB_DATABASE: choppro_ci
       DB_USERNAME: root
       DB_PASSWORD: ci-test-password
+      CHOPPRO_DEMO: '1'
       CHOPPRO_DISABLE_AUTO_BACKUP: '1'
       CHOPPRO_STORAGE_ROOT: /home/runner/work/_temp/choppro-private
     steps:
